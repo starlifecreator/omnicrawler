@@ -18,13 +18,16 @@ from ..core.json_path_syntax import (
     UNSUPPORTED_JSON_PATH_SYNTAX as _UNSUPPORTED_JSON_PATH_SYNTAX,  # noqa: F401 - re-export（配置校验读同一份）
 )
 from ..core.json_path_syntax import (
-    reject_unsupported_json_path as _reject_unsupported_json_path,
+    reject_unsupported_json_path as _reject_unsupported_json_path,  # noqa: F401 - re-export（配置校验读同一份）
 )
+from ..core.json_path_syntax import split_path as _split_path
 from ..core.models import ExtractedRecord, FetchResult, ProcessResult
 from ..core.safe_data import safe_json_loads, safe_regex_search
 from ..core.utils import absolutize_resource_url
+from .default_structure import auto_json_items, auto_list_items, item_fields, whole_page_notice
 from .html_tools import (
     document_base_url,
+    main_text,
     node_attr,
     node_markup,
     node_text,
@@ -631,6 +634,27 @@ class HTMLProcessor:
             if marked_empty:
                 return ProcessResult(confirmed_empty=True)
         fields = extract.get("fields", {})
+        # ISSUE-07：默认路径（无 item_selector、无字段）先自动拆分重复列表项，
+        # 不再只交付一条整页 dump；拆不出才走下面的整页交付并附明示。
+        if not fields and not item_selector and empty_selector is None:
+            auto_items = auto_list_items(document)
+            if auto_items:
+                return ProcessResult(
+                    records=[
+                        ExtractedRecord(
+                            result.final_url, "html_item",
+                            item_fields(item, result.final_url),
+                            {"item": index, "source": "auto_list"},
+                        )
+                        for index, item in enumerate(auto_items, 1)
+                    ],
+                    delivery_notice={
+                        "code": "auto_structured",
+                        "kind": "html_list",
+                        "message": f"已自动识别列表结构并拆分为 {len(auto_items)} 条记录。",
+                        "action": "如需固定字段，请设置 extract.item_selector 与 extract.fields。",
+                    },
+                )
         # ★ 2026-11-27：内嵌 SSR 数据的记录集合（__NEXT_DATA__ / __NUXT__ …）。
         #   DOM 里没有列表容器，记录来自 <script> 里的 JSON。见 `embedded_json` 模块。
         embedded_spec = extract.get("embedded_json")
@@ -700,6 +724,9 @@ class HTMLProcessor:
                     if value is not None:
                         data[str(name)] = value
                     evidence[str(name)] = {"source_url": result.final_url, **trace}
+            elif item_selector:
+                # 有列表容器、无字段规则：逐项拆通用字段，而不是每行重复整页标题。
+                data = item_fields(item, result.final_url)
             else:
                 title_nodes = select_nodes(document, "title")
                 heading_nodes = select_nodes(document, "h1")
@@ -707,7 +734,8 @@ class HTMLProcessor:
                     "url": result.final_url,
                     "title": node_text(title_nodes[0]) if title_nodes else "",
                     "heading": node_text(heading_nodes[0]) if heading_nodes else "",
-                    "text": node_text(item)[:5000],
+                    # ISSUE-16.3：无字段规则的整页正文排除导航/页脚等 boilerplate
+                    "text": main_text(item)[:5000],
                 }
                 if structured["jsonld"]:
                     data["structured_data"] = structured["jsonld"]
@@ -744,30 +772,40 @@ class HTMLProcessor:
                     ExtractedRecord(result.final_url, "document", doc_data,
                                     {"item": 0, "grain": "document", **doc_evidence})
                 )
-        return ProcessResult(records=records)
+        notice = whole_page_notice("html") if not fields and not item_selector else None
+        return ProcessResult(records=records, delivery_notice=notice)
 
 
-_PATH_TOKEN = re.compile(r"([^.[\]]+)|\[(\*|\d+)\]")
+#: 引号键 / 切片的分词逻辑在 `core/json_path_syntax.py`（与校验器共用一份，
+#: 已在模块顶部以 `_split_path` 别名导入）：两套分词一旦只在一边支持新语法，
+#: 就会回到「校验说行、运行说不行」。
+
 
 def json_path(value: Any, path: str) -> list[Any]:
-    if path in {"", "$", "."}:
+    if path in {'', '$', '.'}:
         return [value]
-    # ★ 2026-11-28：不支持的语法必须**显式拒绝**。静默跳过 `..` 会得出「只命中
-    #   顶层」的错误结果 —— 用户看到非空输出，无从发现递归根本没生效。
-    _reject_unsupported_json_path(path)
-    tokens = [a or b for a, b in _PATH_TOKEN.findall(path.lstrip("$."))]
+    # 分词同时完成「不支持语法 / 无法解析」判定（与在线校验器、配置校验同一份）。
+    segments = _split_path(path)
     current = [value]
-    for token in tokens:
+    for kind, payload in segments:
         next_values: list[Any] = []
         for item in current:
-            if token == "*" and isinstance(item, list):
-                next_values.extend(item)
-            elif str(token).isdigit() and isinstance(item, list):
-                index = int(token)
-                if 0 <= index < len(item):
-                    next_values.append(item[index])
-            elif isinstance(item, dict) and token in item:
-                next_values.append(item[token])
+            if kind == 'star':
+                if isinstance(item, list):
+                    next_values.extend(item)
+            elif kind == 'index':
+                if isinstance(item, list):
+                    position = int(payload)
+                    if 0 <= position < len(item):
+                        next_values.append(item[position])
+                elif isinstance(item, dict) and payload in item:
+                    # 数字段对 dict 按**原始数字串**当键命中（`$.00` 取键 `00`）。
+                    next_values.append(item[payload])
+            elif kind == 'slice':
+                if isinstance(item, list):
+                    next_values.extend(item[slice(*payload)])
+            elif isinstance(item, dict) and payload in item:
+                next_values.append(item[payload])
         current = next_values
     return current
 
@@ -839,7 +877,24 @@ class JSONProcessor:
                 raise ValueError("MediaWiki API 返回错误，不能当作零条记录或完整结果")
         extract = self.config.section("extract")
         array_path = collection_reference(extract)
-        if array_path is None:
+        notice: dict[str, Any] | None = None
+        auto_path = ""
+        if array_path is None and not extract.get("fields") \
+                and str(extract.get("item_path", "$")) in {"", "$", "."}:
+            # ISSUE-07：默认 API 形态自动定位对象数组，不把整包当一条记录。
+            auto = auto_json_items(payload)
+            if auto is not None:
+                items, auto_path = auto
+                notice = {
+                    "code": "auto_structured", "kind": "json_list",
+                    "message": f"已自动识别 API 列表 {auto_path} 并拆分为 {len(items)} 条记录。",
+                    "action": "如需固定路径，请设置 extract.item_path 与 extract.fields。",
+                }
+            else:
+                items = json_path(payload, "$")
+                if isinstance(payload, dict):
+                    notice = whole_page_notice("json")
+        elif array_path is None:
             items = json_path(payload, str(extract.get("item_path", "$")))
         else:
             parents = json_path(payload, array_path)
@@ -891,10 +946,10 @@ class JSONProcessor:
                         data[str(name)] = value
                     evidence[str(name)] = entry
             else:
-                data = item if isinstance(item, dict) else {"value": item}
-                evidence = {"path": extract.get("item_path", "$")}
+                data = dict(item) if isinstance(item, dict) else {"value": item}
+                evidence = {"path": auto_path or extract.get("item_path", "$")}
             records.append(ExtractedRecord(result.final_url, "json_item", data, {"item": index, **evidence}))
-        return ProcessResult(records=records)
+        return ProcessResult(records=records, delivery_notice=notice)
 
 
 class TextProcessor:
@@ -1370,6 +1425,12 @@ def _extract_table_fields(
 
 
 def choose_processor(result: FetchResult) -> str:
+    # ISSUE-06：PDF 先于 binary 判定，文本进主记录流（宿主内置处理器），
+    # 不再只落附件零记录。判定细节（魔数/声明类型/后缀弱信号）在 pdf_processor。
+    from .pdf_processor import is_pdf_result
+
+    if is_pdf_result(result):
+        return "pdf"
     content_type = result.content_type
     prefix = result.body[:256].lstrip().lower()
     if "json" in content_type or result.final_url.lower().endswith(".json"):
@@ -1395,3 +1456,6 @@ def register(registry) -> None:
     registry.register_processor("oai-pmh", OaiPmhProcessor)
     registry.register_processor("text", TextProcessor)
     registry.register_processor("table", TableProcessor)
+    from .pdf_processor import PDFProcessor
+
+    registry.register_processor("pdf", PDFProcessor)

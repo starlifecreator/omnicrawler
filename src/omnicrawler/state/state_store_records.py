@@ -30,6 +30,7 @@ from ..quality.semantic_changes import (
     semantic_hash,
     stored_record_identity,
 )
+from ..security.redaction import redact_deep, redact_url_for_storage
 from .notification_queue import enqueue_event
 from .record_fts import search_records as fts_search
 from .record_notification_policy import evaluate_policy
@@ -129,7 +130,7 @@ class RecordsMixin:
         payload = json.loads(row["payload_json"])
         if (previous_setup.get("comparison_scope") != scope
                 or payload.get("content_sha256") != (response["content_sha256"] if response else result.content_hash)
-                or payload.get("final_url") != result.final_url):
+                or payload.get("final_url") != redact_url_for_storage(result.final_url)):
             return False
         if notification:
             self.track_semantic_changes(
@@ -164,12 +165,14 @@ class RecordsMixin:
         """
         self._require_run_id(run_id)
         now = utcnow()
+        stored_url = redact_url_for_storage(result.request.url)
+        stored_final = redact_url_for_storage(result.final_url)
         with self._lock, self.conn:
             latest = (
                 self.conn.execute(
                     "SELECT content_sha256, content_type, charset, size_bytes, etag, last_modified FROM responses "
                     "WHERE final_url=? OR url=? ORDER BY id DESC LIMIT 1",
-                    (result.final_url, result.request.url),
+                    (stored_final, stored_url),
                 ).fetchone()
                 if detect_same_url_changes
                 else None
@@ -193,7 +196,7 @@ class RecordsMixin:
                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
-                    run_id, result.request.fingerprint, result.request.url, result.final_url,
+                    run_id, result.request.fingerprint, stored_url, stored_final,
                     result.status, content_type, charset, size_bytes, digest,
                     raw_path, etag, last_modified,
                     int(changed), result.elapsed_seconds, now,
@@ -202,17 +205,17 @@ class RecordsMixin:
             if keep_versions:
                 existing = self.conn.execute(
                     "SELECT 1 FROM content_versions WHERE url=? AND content_sha256=?",
-                    (result.final_url, digest),
+                    (stored_final, digest),
                 ).fetchone()
                 if existing:
                     self.conn.execute(
                         "UPDATE content_versions SET last_seen_at=?, seen_count=seen_count+1 WHERE url=? AND content_sha256=?",
-                        (now, result.final_url, digest),
+                        (now, stored_final, digest),
                     )
                 else:
                     self.conn.execute(
                         "INSERT INTO content_versions(url, content_sha256, first_seen_at, last_seen_at) VALUES(?,?,?,?)",
-                        (result.final_url, digest, now, now),
+                        (stored_final, digest, now, now),
                     )
         return changed
 
@@ -234,8 +237,9 @@ class RecordsMixin:
                         data_json, evidence_json, created_at
                     ) VALUES(?,?,?,?,?,?,?,?)""",
                     (record_id, run_id, request.fingerprint,
-                     record.source_url, record.record_type, json_text(record.data),
-                     json_text(record.evidence), utcnow()),
+                     redact_url_for_storage(record.source_url), record.record_type,
+                     json_text(redact_deep(record.data)),
+                     json_text(redact_deep(record.evidence)), utcnow()),
                 )
                 # ★ B4-1：**不能**再用 `conn.total_changes` 的差值。
                 #
@@ -310,7 +314,7 @@ class RecordsMixin:
         aliases: dict[tuple[str, str, str], set[str]] = {}
         for record in records:
             identity = stored_record_identity(record.data, record.source_url, identity_fields=identity_fields)
-            row_key = (record.source_url, record.record_type, identity)
+            row_key = (redact_url_for_storage(record.source_url), record.record_type, identity)
             keys.append(row_key)
             if identity_fields and row_key not in aliases:
                 forms = legacy_identity_lookups(record.data, identity_fields)
@@ -443,9 +447,10 @@ class RecordsMixin:
             first_cycle = self._is_first_record_cycle(run_id)
             task_key, scope = self._observation_context(run_id)
             for record in records:
+                stored_source = redact_url_for_storage(record.source_url)
                 identity = stored_record_identity(record.data, record.source_url, identity_fields=identity_fields)
                 digest = semantic_hash(record.data, ignored_fields=ignored_fields)
-                cache_key = (record.source_url, record.record_type, identity)
+                cache_key = (stored_source, record.record_type, identity)
                 before_json = version_cache.get(cache_key)
                 before = json.loads(before_json) if before_json else None
                 old_keys = inferred_legacy_keys(record.data) if not identity_fields else set()
@@ -455,7 +460,7 @@ class RecordsMixin:
                     marks = ",".join("?" for _ in keys)
                     candidates = self.conn.execute(
                         f"SELECT identity,data_json FROM entity_observations WHERE run_id=? AND source_url=? AND record_type=? "
-                        f"AND identity IN ({marks})", (run_id, record.source_url, record.record_type, *keys),
+                        f"AND identity IN ({marks})", (run_id, stored_source, record.record_type, *keys),
                     )
                     for prior in candidates:
                         prior_data = historical_record_data(prior["data_json"])
@@ -469,7 +474,7 @@ class RecordsMixin:
                     observed = self.conn.execute(
                         "SELECT data_json FROM entity_observations WHERE run_id=? AND record_type=? "
                         "AND identity=? AND (source_url=? OR ?) LIMIT 1",
-                        (run_id, record.record_type, identity, record.source_url, bool(identity_fields)),
+                        (run_id, record.record_type, identity, stored_source, bool(identity_fields)),
                     ).fetchone()
                 if observed is not None:
                     if not same_record_data(json.loads(observed["data_json"]), record.data, ignored_fields=ignored_fields):
@@ -497,16 +502,16 @@ class RecordsMixin:
                         """,
                         (
                             run_id,
-                            record.source_url,
+                            stored_source,
                             record.record_type,
                             change.identity,
                             change.change_type,
                             change.similarity,
-                            json_text(change.added_fields),
-                            json_text(change.removed_fields),
-                            json_text(change.modified_fields),
-                            json_text(change.before) if change.before is not None else None,
-                            json_text(change.after) if change.after is not None else None,
+                            json_text(redact_deep(change.added_fields)),
+                            json_text(redact_deep(change.removed_fields)),
+                            json_text(redact_deep(change.modified_fields)),
+                            json_text(redact_deep(change.before)) if change.before is not None else None,
+                            json_text(redact_deep(change.after)) if change.after is not None else None,
                             1 if change.baseline else 0,
                             now,
                         ),
@@ -523,24 +528,24 @@ class RecordsMixin:
                         and (not suppression or change.change_type in {"added", "modified"})):
                     event_id = _record_event_id(
                         self.conn, [run_id, task_key, scope, record.record_type, identity, digest],
-                        source_url=None if identity_fields else record.source_url, target_id=notification["target_id"],
+                        source_url=None if identity_fields else stored_source, target_id=notification["target_id"],
                         old_keys=old_keys,
                     )
                     event = {
                         "envelope_version": 1, "source_kind": "record_fields", "event_id": event_id,
                         "rule_id": notification["rule_id"], "rule_name": notification.get("name", "记录变化"),
                         "task_key": task_key, "run_id": run_id, "comparison_scope": scope,
-                        "config_sha256": notification["config_sha256"], "url": record.source_url,
+                        "config_sha256": notification["config_sha256"], "url": stored_source,
                         "detected_at": now, "previous_hash": semantic_hash(notice_change.before) if notice_change.before is not None else None,
-                        "current_hash": digest, "previous_content": json_text(notice_change.before) if notice_change.before is not None else None,
-                        "current_content": json_text(record.data), "diff_summary": notice_change.change_type,
+                        "current_hash": digest, "previous_content": json_text(redact_deep(notice_change.before)) if notice_change.before is not None else None,
+                        "current_content": json_text(redact_deep(record.data)), "diff_summary": notice_change.change_type,
                         "notification_eligible": not suppression, "suppression_reason": suppression,
                         "details": notice_change.to_dict(), "observed_change_type": change.change_type,
                     }
                     if notification.get("policy", {}).get("semantic_fields"):
                         event["details"]["business_events"] = mapped_events(
                             notice_change.before, record.data, notification["policy"]["semantic_fields"],
-                            identity=change.identity, source_url=record.source_url, observed_at=now,
+                            identity=change.identity, source_url=stored_source, observed_at=now,
                         )
                     enqueue_event(self.conn, notification["rule_id"], event,
                                   targets=[notification["target_id"]], desktop=False)
@@ -548,7 +553,7 @@ class RecordsMixin:
                     "INSERT OR IGNORE INTO entity_observations "
                     "(run_id,task_key,comparison_scope,source_url,record_type,identity,data_json,observed_at) "
                     "VALUES(?,?,?,?,?,?,?,?)",
-                    (run_id, task_key, scope, record.source_url, record.record_type, identity, json_text(record.data), now),
+                    (run_id, task_key, scope, stored_source, record.record_type, identity, json_text(redact_deep(record.data)), now),
                 )
                 self.conn.execute(
                     """
@@ -562,11 +567,11 @@ class RecordsMixin:
                     """,
                     (
                         run_id,
-                        record.source_url,
+                        stored_source,
                         record.record_type,
                         identity,
                         digest,
-                        json_text(record.data),
+                        json_text(redact_deep(record.data)),
                         now,
                         now,
                     ),

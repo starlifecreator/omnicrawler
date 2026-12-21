@@ -5,6 +5,8 @@ import json
 import sqlite3
 from typing import Any
 
+from ..security.redaction import redact_deep
+
 DELIVERY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS target_deliveries(
     event_id TEXT NOT NULL,target_id TEXT NOT NULL,rule_id TEXT NOT NULL,body_json TEXT NOT NULL,
@@ -21,7 +23,7 @@ CREATE TABLE IF NOT EXISTS deliveries(
 
 def enqueue_event(connection: sqlite3.Connection, rule_id: str, event: dict[str, Any], *,
                   targets: list[str], desktop: bool = True, pending: bool = True) -> None:
-    body = json.dumps(event, ensure_ascii=False)
+    body = json.dumps(redact_deep(event), ensure_ascii=False)
     eligible = event.get("notification_eligible", True)
     if desktop:
         # Merely recording an observation is not a submission to a desktop receiver.

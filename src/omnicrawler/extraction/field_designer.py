@@ -89,7 +89,20 @@ def analyze_html(html: str, *, limit: int = 200) -> list[FieldCandidate]:
             )
         )
     candidates.sort(key=lambda item: (-item.score, len(item.css), item.suggested_name, item.text))
-    return candidates[: max(0, limit)]
+    # ISSUE-14：建议字段去重。同一 suggested_name 只保留最高分一个
+    # （旧实现一个目标可建议 27 个字段、大量同名 price/title），
+    # 同一文本+属性的父子重复节点也只留一个。
+    deduped: list[FieldCandidate] = []
+    seen_names: set[str] = set()
+    seen_values: set[tuple[str, str | None]] = set()
+    for item in candidates:
+        value_key = (item.text, item.attribute)
+        if item.suggested_name in seen_names or value_key in seen_values:
+            continue
+        seen_names.add(item.suggested_name)
+        seen_values.add(value_key)
+        deduped.append(item)
+    return deduped[: max(0, limit)]
 
 
 def analyze_url(url: str, *, timeout_seconds: float = 25.0, limit: int = 200) -> list[FieldCandidate]:

@@ -413,6 +413,15 @@ def _suggest(exc: BaseException) -> str:
     if isinstance(declared, str) and declared.strip():
         return declared.strip()
     name = type(exc).__name__
+    # ISSUE-16.4：插件信任/未安装的 PermissionError 必须先于通用
+    # PermissionError 分支判定 —— 此前落进「检查网络策略/文件可读写」，
+    # 与根因（签名不在信任列表）无关。
+    message = str(exc)
+    if "插件" in message and any(token in message for token in ("信任", "签名", "验签")):
+        return ("插件签名未获信任：在插件管理中核对创作者指纹并加入信任列表，"
+                "或改用已信任的签名版本；可用 omnicrawler plugins audit 查看验签明细")
+    if "插件" in message and "未安装" in message:
+        return "在「OmniCrawler 市场」安装所需插件并在本项目启用后重试（此类失败改输入即可解决）"
     if name == "FileNotFoundError":
         return "确认路径存在，或运行 omnicrawler init 创建配置"
     if name == "PermissionError":
@@ -422,12 +431,7 @@ def _suggest(exc: BaseException) -> str:
         return "确认目标站点允许访问，或检查网络策略"
     if name in _INPUT_ERRORS:
         return "修正参数或配置后重试（此类失败重试原样输入不会成功）"
-    # ★ 2026-11-24：「插件未安装」抛的是 `RuntimeError`，落到默认分支后
-    # 被建议「运行 doctor 诊断环境」—— 而它有一个**明确的解决方案**（装插件），
-    # doctor 帮不上忙。按消息识别比按类型识别更准。
-    message = str(exc)
-    if "插件" in message and "未安装" in message:
-        return "在「OmniCrawler 市场」安装所需插件后重试（此类失败改输入即可解决）"
+    # 「插件未安装/未获信任」已在上方先于通用分支判定（ISSUE-16.4）。
     # ★ 命令自己以非零码退出**且没有声明 reason**：它的 output 里往往已经
     #   写明了判断与下一步。先从 output 里认出具体原因，认不出才落兜底。
     #   （有 reason 的情形在函数开头已经查表返回，走不到这里。）

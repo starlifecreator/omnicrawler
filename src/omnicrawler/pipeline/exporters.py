@@ -11,6 +11,7 @@ import stat
 import tempfile
 from collections import Counter
 from collections.abc import Callable
+from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path
 from time import sleep
@@ -19,14 +20,20 @@ from typing import Any
 from ..core.config import AppConfig
 from ..core.file_lock import file_lock
 from ..core.safe_data import safe_json_loads
-from ..core.utils import excel_integer_needs_text, excel_safe, utcnow
+from ..core.utils import (
+    excel_integer_needs_text,
+    excel_safe,
+    strip_xml_illegal_chars,
+    utcnow,
+    xml_illegal_char_count,
+)
 from ..quality.artifact_integrity import verify_artifacts
 from ..quality.error_center import build_error_center
 from ..quality.output_metrics import record_quality_counts
 from ..quality.quality_report import build_quality_report
 from ..quality.schema_registry import ALLOWED_EXPORT_SQL_TYPES, export_types_from_rules
 from ..security.paths import require_workspace_path
-from ..security.redaction import redact_log_text
+from ..security.redaction import redact_deep, redact_exception_text, redact_log_text
 from ..state import StateStore
 from .export_receipts import validate_default_export_directory
 
@@ -188,6 +195,42 @@ def _excel_cell(value: Any) -> Any:
     return excel_safe(value, preserve_integer_precision=True)
 
 
+def _count_cleaned(values: Any, counter: dict[str, int]) -> None:
+    """累计将被 excel_safe 清洗的单元格数/字符数（ISSUE-04：清洗必须可追溯）。"""
+    for value in values:
+        removed = xml_illegal_char_count(value)
+        if removed:
+            counter["cells"] += 1
+            counter["chars"] += removed
+
+
+@contextmanager
+def _isolated_format(fmt: str, failures: dict[str, str], warnings: list[str]):
+    """单格式隔离（ISSUE-04）：任一格式失败只登记原因，其余格式继续交付。
+
+    此前 xlsx 抛 IllegalCharacterError 直接打穿整轮：已抓记录无 summary、
+    无登记交付，整轮被判失败。失败必须明示（summary.format_failures +
+    warning），且整轮状态由上层据此降为 partial_success，不得报 succeeded。
+    """
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 - 格式隔离边界，原因登记后继续
+        reason = f"{type(exc).__name__}: {_failure_reason(exc)}"
+        failures[fmt] = reason
+        warnings.append(f"{fmt} 导出失败（已隔离，其他已配置格式继续交付）：{reason}")
+        LOGGER.warning("%s 导出失败，已隔离：%s", fmt, reason)
+
+
+def _failure_reason(exc: BaseException) -> str:
+    """失败原因进 summary/warning 前脱敏、去控制字符并截断。
+
+    异常文本可能带 URL 凭据（ISSUE-01 同源）或正是触发失败的控制字符本身，
+    两者都不得原样进入交付摘要。
+    """
+    reason = strip_xml_illegal_chars(redact_log_text(str(exc))).strip()
+    return reason[:300] or type(exc).__name__
+
+
 def _preserve_previous_delivery(
     final: Path, staged: Path, files: dict[str, str], run_id: str | None,
 ) -> list[str]:
@@ -235,28 +278,39 @@ class _DeliveryRecoveryError(RuntimeError):
     """The OS also refused rollback; leave the original products available."""
 
 
-def _publish_delivery(final: Path, staged: Path, names: list[Path]) -> None:
-    """Commit summary last; if replacing a file fails, roll back already-replaced paths."""
-    backups = staged / ".rollback"
-    backups.mkdir()
-    replaced: list[tuple[Path, Path | None]] = []
-    try:
-        for name in dict.fromkeys(names):
-            target = require_workspace_path(final / name, root=final, what="delivery destination")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            saved = None
-            if target.exists():
-                saved = backups / name
-                saved.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    os.link(target, saved)
-                except OSError:
-                    shutil.copy2(target, saved)
-            (staged / name).replace(target)
-            replaced.append((target, saved))
-    except BaseException:
+class _DeliveryPublisher:
+    """逐文件发布交付物，保留原件备份直到 summary 落地。
+
+    集成语义（lane2×上游）：单个格式文件发布失败只隔离该格式
+    （调用方登记 format_failures，其余继续，旧文件因 replace 失败原样保留）；
+    但 summary 是交付收据——它发布失败时必须回滚已发布文件并报错，
+    不得留下「新数据 + 旧收据」的半套交付。
+    """
+
+    def __init__(self, final: Path, staged: Path) -> None:
+        self.final = final
+        self.staged = staged
+        self.backups = staged / ".rollback"
+        self.backups.mkdir()
+        self.replaced: list[tuple[Path, Path | None]] = []
+
+    def publish(self, name: Path) -> None:
+        target = require_workspace_path(self.final / name, root=self.final, what="delivery destination")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        saved = None
+        if target.exists():
+            saved = self.backups / name
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(target, saved)
+            except OSError:
+                shutil.copy2(target, saved)
+        (self.staged / name).replace(target)
+        self.replaced.append((target, saved))
+
+    def rollback(self) -> None:
         locked = []
-        for target, saved in reversed(replaced):
+        for target, saved in reversed(self.replaced):
             try:
                 if saved is None:
                     target.unlink(missing_ok=True)
@@ -267,8 +321,18 @@ def _publish_delivery(final: Path, staged: Path, names: list[Path]) -> None:
         if locked:
             raise _DeliveryRecoveryError(
                 f"交付回滚被阻止；关闭占用以下文件的程序后重试：{', '.join(locked)}。"
-                f"原文件按原有名称保存在 {backups}；新建的文件没有原件。"
+                f"原文件按原有名称保存在 {self.backups}；新建的文件没有原件。"
             ) from None
+
+
+def _publish_delivery(final: Path, staged: Path, names: list[Path]) -> None:
+    """Commit summary last; if replacing a file fails, roll back already-replaced paths."""
+    publisher = _DeliveryPublisher(final, staged)
+    try:
+        for name in dict.fromkeys(names):
+            publisher.publish(name)
+    except BaseException:
+        publisher.rollback()
         raise
 
 
@@ -330,7 +394,10 @@ def _observed_export(config: AppConfig, state: StateStore, run_id: str | None,
         return summary
 
 
-def _write_rows(handle: Any, headers: list[str], rows: list[dict[str, Any]]) -> int:
+def _write_rows(
+    handle: Any, headers: list[str], rows: list[dict[str, Any]],
+    cleaned: dict[str, int] | None = None,
+) -> int:
     """按 ``headers`` 顺序写一批 dict 到 CSV（等价于 `DictWriter`，但快约 2x）。
 
     ★ 2026-11-27 实测（30k 行 × 9 列）：
@@ -346,7 +413,9 @@ def _write_rows(handle: Any, headers: list[str], rows: list[dict[str, Any]]) -> 
     ★ 为什么**不**在 `excel_safe` 上再动手：实测反而更慢（见 `core/utils.py` 的注释）。
     """
     writer = csv.writer(handle)
-    writer.writerow(headers)
+    if cleaned is not None:
+        _count_cleaned(headers, cleaned)
+    writer.writerow([excel_safe(header) for header in headers])
     # ★ 2026-12-03：**返回被截断的单元格数**。此前这里默默 `excel_safe` 就完事，
     #   而 `table_io` 的 CSV/XLSX 写入器两边都会数并且告诉用户。同一件事不能两个出口不一样。
     truncated = 0
@@ -355,6 +424,8 @@ def _write_rows(handle: Any, headers: list[str], rows: list[dict[str, Any]]) -> 
         for value in values:
             if isinstance(value, str) and len(value) > _MAX_CELL_CHARS:
                 truncated += 1
+        if cleaned is not None:
+            _count_cleaned(values, cleaned)
         writer.writerow([excel_safe(value) for value in values])
     return truncated
 
@@ -470,6 +541,8 @@ def _stage_delivery(config: AppConfig, state: StateStore, run_id: str | None,
     #: 现在**只解析一次**，后续全部复用。
     parsed_data: list[Any] = []
     parsed_evidence: list[Any] = []
+    #: 单条坏记录（data_json 损坏等）隔离标注，不丢整轮（ISSUE-04 部分交付）。
+    record_errors: list[dict[str, str]] = []
     for row in raw_records:
         flat = {
             "record_id": row["record_id"],
@@ -486,14 +559,23 @@ def _stage_delivery(config: AppConfig, state: StateStore, run_id: str | None,
             "source_url": redact_log_text(str(row["source_url"] or "")),
             "record_type": row["record_type"], "created_at": row["created_at"],
         }
-        data_value = json.loads(row["data_json"])
-        evidence_value = json.loads(row["evidence_json"])
-        data_value, evidence_value = privacy.record(data_value, evidence_value, redactions)
-        flat["source_url"] = privacy.sanitize(flat["source_url"], counts=redactions)
+        try:
+            data_value = json.loads(row["data_json"])
+            evidence_value = json.loads(row["evidence_json"])
+            data_value, evidence_value = privacy.record(data_value, evidence_value, redactions)
+            flat["source_url"] = privacy.sanitize(flat["source_url"], counts=redactions)
+            fields = {}
+            _flatten_paths((), data_value, fields)
+        except Exception as exc:  # noqa: BLE001 - 单条坏数据隔离，其余记录照常交付
+            reason = f"{type(exc).__name__}: {_failure_reason(exc)}"
+            record_errors.append({"record_id": str(row["record_id"]), "error": reason})
+            LOGGER.warning("记录 %s 导出解析失败，已隔离标注：%s", row["record_id"], reason)
+            data_value = {"_export_error": reason}
+            evidence_value = {}
+            fields = {}
+            _flatten_paths((), data_value, fields)
         parsed_data.append(data_value)
         parsed_evidence.append(evidence_value)
-        fields: dict[tuple[str, ...], Any] = {}
-        _flatten_paths((), data_value, fields)
         field_paths.update(fields)
         field_rows.append(fields)
         records.append(flat)
@@ -533,6 +615,16 @@ def _stage_delivery(config: AppConfig, state: StateStore, run_id: str | None,
     #: 合计会把一个超长单元格报成「2 个」（实测）。
     csv_truncated_cells = 0
     xlsx_truncated_cells = 0
+    #: 被清洗的控制字符计数（按格式分开，与截断计数同一口径）。
+    csv_cleaned: dict[str, int] = {"cells": 0, "chars": 0}
+    xlsx_cleaned: dict[str, int] = {"cells": 0, "chars": 0}
+    #: 格式隔离登记：fmt -> 失败原因（脱敏后）。非空即部分交付。
+    format_failures: dict[str, str] = {}
+    if record_errors:
+        optional_warnings.append(
+            f"有 {len(record_errors)} 条记录导出解析失败，已隔离标注（_export_error），"
+            "其余记录照常交付；原始数据仍在断点库。"
+        )
     # 交付列名冲突的告警：在产物列表就绪后统一追加（循环里只收集冲突名）
     if flat_key_collisions:
         optional_warnings.append(
@@ -551,13 +643,16 @@ def _stage_delivery(config: AppConfig, state: StateStore, run_id: str | None,
                 headers.append(key)
     duckdb_plan = None
     if outputs.get("duckdb", False):
+        # 集成（lane2×上游）：缺库/非法列名是单格式问题，隔离登记、
+        # 其余格式继续；但列名碰撞/整数精度等预检失败意味着继续交付会
+        # 静默丢数据——整轮中止并保留上一次完整交付（上游契约）。
         try:
-            import duckdb
-        except ImportError:
-            optional_warnings.append(
-                "DuckDB output was requested but duckdb is unavailable; install omnicrawler-platform[storage]"
-            )
-        else:
+            try:
+                import duckdb  # noqa: F401
+            except ImportError as exc:
+                raise RuntimeError(
+                    "DuckDB output was requested but duckdb is unavailable; install omnicrawler-platform[storage]"
+                ) from exc
             columns = _validate_column_names(headers or ["record_id"])
             rules = config.section("extract").get("fields")
             declared_types = export_types_from_rules(rules if isinstance(rules, dict) else None)
@@ -568,25 +663,38 @@ def _stage_delivery(config: AppConfig, state: StateStore, run_id: str | None,
                 for name in columns
             )
             duckdb_plan = columns, declared_types, typed
+        except ValueError as exc:
+            if not str(exc).startswith("Invalid DuckDB column name"):
+                raise
+            reason = f"{type(exc).__name__}: {_failure_reason(exc)}"
+            format_failures["duckdb"] = reason
+            optional_warnings.append(f"duckdb 导出失败（已隔离，其他已配置格式继续交付）：{reason}")
+            LOGGER.warning("duckdb 导出失败，已隔离：%s", reason)
+        except RuntimeError as exc:
+            reason = f"{type(exc).__name__}: {_failure_reason(exc)}"
+            format_failures["duckdb"] = reason
+            optional_warnings.append(f"duckdb 导出失败（已隔离，其他已配置格式继续交付）：{reason}")
+            LOGGER.warning("duckdb 导出失败，已隔离：%s", reason)
     if outputs.get("jsonl", True):
-        path = output / "records.jsonl"
-        from ..services.atomic_output import atomic_output
+        with _isolated_format("jsonl", format_failures, optional_warnings):
+            path = output / "records.jsonl"
+            from ..services.atomic_output import atomic_output
 
-        with atomic_output(path, {}) as staged, staged.open("w", encoding="utf-8") as handle:
-            for row, flat, data_value, evidence in zip(
-                raw_records, records, parsed_data, parsed_evidence, strict=True
-            ):
-                # S3.4.1 ①：同一份数据不写两遍——剔除 data_json/evidence_json
-                # 原始列，只保留展开的 data/evidence。
-                # 2026-11-25：data/evidence 复用上面的解析结果，不再重复 json.loads。
-                clean = {key: value for key, value in row.items() if key not in {"data_json", "evidence_json"}}
-                # ★ 2026-12-03：jsonl 走的是 `raw_records`（未脱敏），
-                #   不是上面已脱敏的 `records` —— 这一行漏了就是一个凭据完整外带。
-                clean["source_url"] = flat["source_url"]
-                clean["data"] = data_value
-                clean["evidence"] = evidence
-                handle.write(json.dumps(clean, ensure_ascii=False, allow_nan=False) + "\n")
-        files["jsonl"] = str(path)
+            with atomic_output(path, {}) as staged, staged.open("w", encoding="utf-8") as handle:
+                for row, flat, data_value, evidence in zip(
+                    raw_records, records, parsed_data, parsed_evidence, strict=True
+                ):
+                    # S3.4.1 ①：同一份数据不写两遍——剔除 data_json/evidence_json
+                    # 原始列，只保留展开的 data/evidence。
+                    # 2026-11-25：data/evidence 复用上面的解析结果，不再重复 json.loads。
+                    clean = {key: value for key, value in row.items() if key not in {"data_json", "evidence_json"}}
+                    # ★ 2026-12-03：jsonl 走的是 `raw_records`（未脱敏），
+                    #   不是上面已脱敏的 `records` —— 这一行漏了就是一个凭据完整外带。
+                    clean["source_url"] = flat["source_url"]
+                    clean["data"] = data_value
+                    clean["evidence"] = evidence
+                    handle.write(json.dumps(clean, ensure_ascii=False, allow_nan=False) + "\n")
+            files["jsonl"] = str(path)
     # ★ 2026-11-27：两种粒度混在一张表里时，**必须说出来**。
     #
     #   实测（thunderbit.com）：30 条列表项 + 1 条整页信息，并成一张宽表后
@@ -611,282 +719,315 @@ def _stage_delivery(config: AppConfig, state: StateStore, run_id: str | None,
         )
     # S3.4.1 ②：CSV 列按字段定义顺序（extract.fields 键序），附加列按首次出现顺序
     if outputs.get("csv", True):
-        path = output / "records.csv"
-        with path.open("w", encoding="utf-8-sig", newline="") as handle:
-            # ★ 2026-11-25：`DictWriter` + 生成器 dict → `writer` + 显式列表。
-            #
-            # `DictWriter.writerow` 每格都要 `rowdict.get(key, restval)` 再走
-            # `_dict_to_list`；而生成器还在每行新建一个完整 dict（8 列 = 8 次
-            # dict 插入）只为被 DictWriter 再拆开。改成按 headers 顺序直接取值：
-            #
-            #     DictWriter + 生成器 : 123 ms
-            #     writer + 显式列表    :  88 ms   -> 快 1.4x，输出逐字节相同
-            #
-            # 仍然逐行写出（不整表进内存），只去掉中间那层 dict。
-            rows_writer = csv.writer(handle)
-            rows_writer.writerow(headers)
-            safe = excel_safe
-            for row in records:
-                values = [row.get(key, "") for key in headers]
-                for value in values:
-                    if isinstance(value, str) and len(value) > _MAX_CELL_CHARS:
-                        csv_truncated_cells += 1
-                rows_writer.writerow([safe(value) for value in values])
-        files["csv"] = str(path)
-        quality_path = output / "record_quality.csv"
-        with quality_path.open("w", encoding="utf-8-sig", newline="") as handle:
-            csv_truncated_cells += _write_rows(handle, quality_headers, quality_rows)
-        files["quality_csv"] = str(quality_path)
+        with _isolated_format("csv", format_failures, optional_warnings):
+            path = output / "records.csv"
+            with path.open("w", encoding="utf-8-sig", newline="") as handle:
+                # ★ 2026-11-25：`DictWriter` + 生成器 dict → `writer` + 显式列表。
+                #
+                # `DictWriter.writerow` 每格都要 `rowdict.get(key, restval)` 再走
+                # `_dict_to_list`；而生成器还在每行新建一个完整 dict（8 列 = 8 次
+                # dict 插入）只为被 DictWriter 再拆开。改成按 headers 顺序直接取值：
+                #
+                #     DictWriter + 生成器 : 123 ms
+                #     writer + 显式列表    :  88 ms   -> 快 1.4x，输出逐字节相同
+                #
+                # 仍然逐行写出（不整表进内存），只去掉中间那层 dict。
+                rows_writer = csv.writer(handle)
+                _count_cleaned(headers, csv_cleaned)
+                rows_writer.writerow([excel_safe(header) for header in headers])
+                safe = excel_safe
+                for row in records:
+                    values = [row.get(key, "") for key in headers]
+                    for value in values:
+                        if isinstance(value, str) and len(value) > _MAX_CELL_CHARS:
+                            csv_truncated_cells += 1
+                    _count_cleaned(values, csv_cleaned)
+                    rows_writer.writerow([safe(value) for value in values])
+            files["csv"] = str(path)
+            quality_path = output / "record_quality.csv"
+            with quality_path.open("w", encoding="utf-8-sig", newline="") as handle:
+                csv_truncated_cells += _write_rows(handle, quality_headers, quality_rows, csv_cleaned)
+            files["quality_csv"] = str(quality_path)
 
 
     # S3.4.1 ⑤：responses.csv/errors.csv 文件受 outputs.csv 开关约束；
     # 数据本身始终加载（xlsx 内嵌"抓取清单/错误记录"sheet 也需要）
-    response_rows = state.rows(
-        f"SELECT final_url, status_code, content_type, size_bytes, content_sha256, raw_path, changed, elapsed_seconds, fetched_at FROM responses{where} ORDER BY id",
-        params,
-    )
-    # ★ 2026-12-03：`responses.csv` 的 `final_url` 同样是要交付出去的 URL，
-    #   与 `records.csv` 的 `source_url` 同一形态（同一个凭据会同时出现在两张表里）。
-    response_rows = [
-        privacy.sanitize({**row, "final_url": redact_log_text(str(row.get("final_url") or ""))}, counts=redactions)
-        for row in response_rows
-    ]
-    response_headers = list(response_rows[0]) if response_rows else ["final_url", "status_code", "content_type", "size_bytes", "content_sha256", "raw_path", "changed", "elapsed_seconds", "fetched_at"]
-    error_rows = state.rows(f"SELECT url, stage, error_type, message, retryable, created_at FROM errors{where} ORDER BY id", params)
-    # ★ 2026-12-03：**导出交付物里不得出现 URL 内嵌凭据**。
-    #   `errors.csv` 直接写了 `errors.url`，而那一列就是种子 URL 原样 —— 实测：
-    #
-    #       https://alice:tok_CSV123@127.0.0.1:1/x,policy,PermissionError,...
-    #
-    #   而导出交付物是要发出去/归档的东西。同一份输出里其他文件
-    #   （records / responses / summary）都已脱敏，只有这一张漏了。
-    #
-    # ★★ 2026-12-03（第二次）：上一次只挡了 `user:pass@host` 形式，
-    #   **查询参数里的凭据仍然原样导出**。实测：
-    #
-    #       seeds: ["https://example.invalid/x?api_key=tok_EC_88"]
-    #       errors.csv -> …,https://example.invalid/x?api_key=tok_EC_88,…
-    #
-    #   原因：`redact_url()` 只处理 userinfo，不看查询参数；
-    #   而 `redact_log_text()` 两个都处理（实测对比确认）。
-    #   导出交付物是要发出去的 —— 这里必须用**严格的那个**。
-    #
-    # ★★ 2026-12-03（第三次，实测）：上两次只处理了 `url` 列，
-    #   而 **`message` 列一直是明文**。实测：
-    #
-    #       errors.csv -> …,ConnectionError,请求失败: https://alice:tok_ERRMSG_9@…?api_key=tok_ERRQ_9,…
-    #       xlsx 「错误记录」sheet -> 同一句明文
-    #
-    #   `message` 存的是 `str(exc)`，而异常文本里带 URL 是极常见的（`请求 {url} 失败`）。
-    #   只遮 `url` 列等于只堵了一半。
-    #
-    #   现在对**整行的所有字符串值**过一遍（对正常值无副作用：
-    #   `stage` / `error_type` 是标识符，不含 URL）。
-    error_rows = [
-        privacy.sanitize({
-            key: (redact_log_text(value) if isinstance(value, str) else value)
-            for key, value in row.items()
-        }, counts=redactions)
-        for row in error_rows
-    ]
-    error_headers = list(error_rows[0]) if error_rows else ["url", "stage", "error_type", "message", "retryable", "created_at"]
+    response_rows: list[dict[str, Any]] = []
+    error_rows: list[dict[str, Any]] = []
+    response_headers = ["final_url", "status_code", "content_type", "size_bytes", "content_sha256", "raw_path", "changed", "elapsed_seconds", "fetched_at"]
+    error_headers = ["url", "stage", "error_type", "message", "retryable", "created_at"]
+    with _isolated_format("responses_errors", format_failures, optional_warnings):
+        response_rows = state.rows(
+            f"SELECT final_url, status_code, content_type, size_bytes, content_sha256, raw_path, changed, elapsed_seconds, fetched_at FROM responses{where} ORDER BY id",
+            params,
+        )
+        # ★ 2026-12-03：`responses.csv` 的 `final_url` 同样是要交付出去的 URL，
+        #   与 `records.csv` 的 `source_url` 同一形态（同一个凭据会同时出现在两张表里）。
+        response_rows = [
+            privacy.sanitize({**row, "final_url": redact_log_text(str(row.get("final_url") or ""))}, counts=redactions)
+            for row in response_rows
+        ]
+        response_headers = list(response_rows[0]) if response_rows else ["final_url", "status_code", "content_type", "size_bytes", "content_sha256", "raw_path", "changed", "elapsed_seconds", "fetched_at"]
+        error_rows = state.rows(f"SELECT url, stage, error_type, message, retryable, created_at FROM errors{where} ORDER BY id", params)
+        # ★ 2026-12-03：**导出交付物里不得出现 URL 内嵌凭据**。
+        #   `errors.csv` 直接写了 `errors.url`，而那一列就是种子 URL 原样 —— 实测：
+        #
+        #       https://alice:tok_CSV123@127.0.0.1:1/x,policy,PermissionError,...
+        #
+        #   而导出交付物是要发出去/归档的东西。同一份输出里其他文件
+        #   （records / responses / summary）都已脱敏，只有这一张漏了。
+        #
+        # ★★ 2026-12-03（第二次）：上一次只挡了 `user:pass@host` 形式，
+        #   **查询参数里的凭据仍然原样导出**。实测：
+        #
+        #       seeds: ["https://example.invalid/x?api_key=tok_EC_88"]
+        #       errors.csv -> …,https://example.invalid/x?api_key=tok_EC_88,…
+        #
+        #   原因：`redact_url()` 只处理 userinfo，不看查询参数；
+        #   而 `redact_log_text()` 两个都处理（实测对比确认）。
+        #   导出交付物是要发出去的 —— 这里必须用**严格的那个**。
+        #
+        # ★★ 2026-12-03（第三次，实测）：上两次只处理了 `url` 列，
+        #   而 **`message` 列一直是明文**。实测：
+        #
+        #       errors.csv -> …,ConnectionError,请求失败: https://alice:tok_ERRMSG_9@…?api_key=tok_ERRQ_9,…
+        #       xlsx 「错误记录」sheet -> 同一句明文
+        #
+        #   `message` 存的是 `str(exc)`，而异常文本里带 URL 是极常见的（`请求 {url} 失败`）。
+        #   只遮 `url` 列等于只堵了一半。
+        #
+        #   现在对**整行的所有字符串值**过一遍（对正常值无副作用：
+        #   `stage` / `error_type` 是标识符，不含 URL）。
+        error_rows = [
+            privacy.sanitize({
+                key: (redact_exception_text(value) if isinstance(value, str) else value)
+                for key, value in row.items()
+            }, counts=redactions)
+            for row in error_rows
+        ]
+        error_headers = list(error_rows[0]) if error_rows else ["url", "stage", "error_type", "message", "retryable", "created_at"]
     if outputs.get("csv", True):
-        response_path = output / "responses.csv"
-        with response_path.open("w", encoding="utf-8-sig", newline="") as handle:
-            csv_truncated_cells += _write_rows(handle, response_headers, response_rows)
-        files["responses_csv"] = str(response_path)
+        with _isolated_format("csv", format_failures, optional_warnings):
+            response_path = output / "responses.csv"
+            with response_path.open("w", encoding="utf-8-sig", newline="") as handle:
+                csv_truncated_cells += _write_rows(handle, response_headers, response_rows, csv_cleaned)
+            files["responses_csv"] = str(response_path)
 
-        error_path = output / "errors.csv"
-        with error_path.open("w", encoding="utf-8-sig", newline="") as handle:
-            csv_truncated_cells += _write_rows(handle, error_headers, error_rows)
-        files["errors_csv"] = str(error_path)
+            error_path = output / "errors.csv"
+            with error_path.open("w", encoding="utf-8-sig", newline="") as handle:
+                csv_truncated_cells += _write_rows(handle, error_headers, error_rows, csv_cleaned)
+            files["errors_csv"] = str(error_path)
 
     if outputs.get("xlsx", True):
-        try:
-            from openpyxl import Workbook
-            from openpyxl.styles import Font, PatternFill
-        except ImportError:
-            # S2.5.24：xlsx 缺 openpyxl 显式告警（与 parquet/duckdb 一致），不再静默丢弃
-            LOGGER.warning(
-                "xlsx 导出已启用但未安装 openpyxl；跳过 xlsx（pip install openpyxl）"
-            )
-        else:
-            # ★ 2026-11-25：改用 **write_only 模式**（实测 8.19x）。
-            #
-            # 默认 Workbook 每写一个单元格都会构造 Cell 对象并跑一遍
-            # `check_string` / `_bind_value`，2 万条 × 8 列 = 16 万次 —— 实测
-            # 20k 行 717 ms，其中 1.76 s 累计在 `openpyxl.writer.excel.save`
-            # 的逐格构造上。write_only 直接把值流式写进 XML，不保留单元格对象：
-            #
-            #     普通 Workbook :  717 ms
-            #     write_only    :   88 ms   -> 8.19x
-            #
-            # 限制与处理：
-            #   * write_only 下**没有 `workbook.active`**，必须 create_sheet；
-            #   * 表头样式不能用 `sheet[1]` 回读，得先造 `WriteOnlyCell` 再 append；
-            #   * `freeze_panes` / 多 sheet / 样式**都保留**（已实测读回验证）。
-            from openpyxl.cell import WriteOnlyCell
+        with _isolated_format("xlsx", format_failures, optional_warnings):
+            try:
+                from openpyxl import Workbook
+                from openpyxl.styles import Font, PatternFill
+            except ImportError as exc:
+                # 缺库也是该格式未交付：登记 format_failures 并明示，不静默丢弃。
+                raise RuntimeError(
+                    "xlsx 导出已启用但未安装 openpyxl；跳过 xlsx（pip install openpyxl）"
+                ) from exc
+            else:
+                # ★ 2026-11-25：改用 **write_only 模式**（实测 8.19x）。
+                #
+                # 默认 Workbook 每写一个单元格都会构造 Cell 对象并跑一遍
+                # `check_string` / `_bind_value`，2 万条 × 8 列 = 16 万次 —— 实测
+                # 20k 行 717 ms，其中 1.76 s 累计在 `openpyxl.writer.excel.save`
+                # 的逐格构造上。write_only 直接把值流式写进 XML，不保留单元格对象：
+                #
+                #     普通 Workbook :  717 ms
+                #     write_only    :   88 ms   -> 8.19x
+                #
+                # 限制与处理：
+                #   * write_only 下**没有 `workbook.active`**，必须 create_sheet；
+                #   * 表头样式不能用 `sheet[1]` 回读，得先造 `WriteOnlyCell` 再 append；
+                #   * `freeze_panes` / 多 sheet / 样式**都保留**（已实测读回验证）。
+                from openpyxl.cell import WriteOnlyCell
 
-            workbook = Workbook(write_only=True)
-            sheet = workbook.create_sheet("结构化记录")
-            sheet.freeze_panes = "A2"
-            header_cells = []
-            for name in headers:
-                cell = WriteOnlyCell(sheet, value=name)
-                cell.font = Font(bold=True, color="FFFFFF")
-                cell.fill = PatternFill("solid", fgColor="1F4E78")
-                header_cells.append(cell)
-            sheet.append(header_cells)
-            # S3.4.1 ⑦：xlsx 行上限保护（Excel 单表 1,048,576 行硬限）
-            XLSX_ROW_LIMIT = 1_000_000
-            # ★ 2026-12-03：**行截断也要进 summary**。
-            #
-            #   此前这里只写 `LOGGER.warning` —— 而那个\u65e5志在 GUI 里是折叠的\uff0c
-            #   用户拿到一份少了行的 xlsx，summary 里一个字都没说。
-            #   ★ 与单元格截断同一个道理：**静默截断 = 拿到错东西**。
-            if len(records) > XLSX_ROW_LIMIT:
-                LOGGER.warning(
-                    "xlsx 记录数 %d 超过单表上限 %d，超出部分已截断", len(records), XLSX_ROW_LIMIT
-                )
-                optional_warnings.append(
-                    f"XLSX 表格有 {len(records) - XLSX_ROW_LIMIT} 行超过单表上限"
-                    f"（{XLSX_ROW_LIMIT} 行），已截断。"
-                    "CSV / JSONL 不受此限制，完整记录从那里取。"
-                )
-            text_integer_cells = 0
-            for row in records[:XLSX_ROW_LIMIT]:
-                values = [row.get(key, "") for key in headers]
-                for value in values:
-                    if isinstance(value, str) and len(value) > _MAX_CELL_CHARS:
-                        xlsx_truncated_cells += 1
-                text_integer_cells += sum(excel_integer_needs_text(value) for value in values)
-                sheet.append([_excel_cell(value) for value in values])
-            quality_sheet = workbook.create_sheet("质量与复核")
-            quality_sheet.freeze_panes = "A2"
-            quality_sheet.append(quality_headers)
-            response_sheet = workbook.create_sheet("抓取清单")
-            response_sheet.append(response_headers)
-            error_sheet = workbook.create_sheet("错误记录")
-            error_sheet.append(error_headers)
-            # ★ 2026-12-03：三个辅助 sheet 同样要计截断 —— 它们也用同一个 `_excel_cell`。
-            #   只给主 sheet 计数，就是「同一件事只算一半」。
-            for rows, sheet_obj, sheet_headers in (
-                (quality_rows, quality_sheet, quality_headers),
-                (response_rows, response_sheet, response_headers),
-                (error_rows, error_sheet, error_headers),
-            ):
-                for row in rows[:XLSX_ROW_LIMIT]:
-                    values = [row.get(key, "") for key in sheet_headers]
+                workbook = Workbook(write_only=True)
+                sheet = workbook.create_sheet("结构化记录")
+                sheet.freeze_panes = "A2"
+                _count_cleaned(headers, xlsx_cleaned)
+                header_cells = []
+                for name in headers:
+                    cell = WriteOnlyCell(sheet, value=_excel_cell(name))
+                    cell.font = Font(bold=True, color="FFFFFF")
+                    cell.fill = PatternFill("solid", fgColor="1F4E78")
+                    header_cells.append(cell)
+                sheet.append(header_cells)
+                # S3.4.1 ⑦：xlsx 行上限保护（Excel 单表 1,048,576 行硬限）
+                XLSX_ROW_LIMIT = 1_000_000
+                # ★ 2026-12-03：**行截断也要进 summary**。
+                #
+                #   此前这里只写 `LOGGER.warning` —— 而那个\u65e5志在 GUI 里是折叠的\uff0c
+                #   用户拿到一份少了行的 xlsx，summary 里一个字都没说。
+                #   ★ 与单元格截断同一个道理：**静默截断 = 拿到错东西**。
+                if len(records) > XLSX_ROW_LIMIT:
+                    LOGGER.warning(
+                        "xlsx 记录数 %d 超过单表上限 %d，超出部分已截断", len(records), XLSX_ROW_LIMIT
+                    )
+                    optional_warnings.append(
+                        f"XLSX 表格有 {len(records) - XLSX_ROW_LIMIT} 行超过单表上限"
+                        f"（{XLSX_ROW_LIMIT} 行），已截断。"
+                        "CSV / JSONL 不受此限制，完整记录从那里取。"
+                    )
+                text_integer_cells = 0
+                for row in records[:XLSX_ROW_LIMIT]:
+                    values = [row.get(key, "") for key in headers]
                     for value in values:
                         if isinstance(value, str) and len(value) > _MAX_CELL_CHARS:
                             xlsx_truncated_cells += 1
                     text_integer_cells += sum(excel_integer_needs_text(value) for value in values)
-                    sheet_obj.append([_excel_cell(value) for value in values])
-            if text_integer_cells:
-                optional_warnings.append(f"XLSX: preserved {text_integer_cells} long integer cells as text")
-            path = output / "extraction_results.xlsx"
-            try:
-                workbook.save(path)
-            except (PermissionError, OSError) as exc:
-                # S3.4.1 ⑧：文件被占用/不可写时友好错误，不再裸抛
-                raise RuntimeError(
-                    f"无法写入 Excel 文件 {path}——文件可能被其他程序占用或目录不可写: {exc}"
-                ) from exc
-            files["xlsx"] = str(path)
+                    _count_cleaned(values, xlsx_cleaned)
+                    sheet.append([_excel_cell(value) for value in values])
+                quality_sheet = workbook.create_sheet("质量与复核")
+                quality_sheet.freeze_panes = "A2"
+                _count_cleaned(quality_headers, xlsx_cleaned)
+                quality_sheet.append([_excel_cell(name) for name in quality_headers])
+                response_sheet = workbook.create_sheet("抓取清单")
+                _count_cleaned(response_headers, xlsx_cleaned)
+                response_sheet.append([_excel_cell(name) for name in response_headers])
+                error_sheet = workbook.create_sheet("错误记录")
+                _count_cleaned(error_headers, xlsx_cleaned)
+                error_sheet.append([_excel_cell(name) for name in error_headers])
+                # ★ 2026-12-03：三个辅助 sheet 同样要计截断 —— 它们也用同一个 `_excel_cell`。
+                #   只给主 sheet 计数，就是「同一件事只算一半」。
+                for rows, sheet_obj, sheet_headers in (
+                    (quality_rows, quality_sheet, quality_headers),
+                    (response_rows, response_sheet, response_headers),
+                    (error_rows, error_sheet, error_headers),
+                ):
+                    for row in rows[:XLSX_ROW_LIMIT]:
+                        values = [row.get(key, "") for key in sheet_headers]
+                        for value in values:
+                            if isinstance(value, str) and len(value) > _MAX_CELL_CHARS:
+                                xlsx_truncated_cells += 1
+                        text_integer_cells += sum(excel_integer_needs_text(value) for value in values)
+                        _count_cleaned(values, xlsx_cleaned)
+                        sheet_obj.append([_excel_cell(value) for value in values])
+                if text_integer_cells:
+                    optional_warnings.append(f"XLSX: preserved {text_integer_cells} long integer cells as text")
+                path = output / "extraction_results.xlsx"
+                try:
+                    # 原子发布：写失败不毁掉上一次完好的 xlsx，也不留半成品。
+                    from ..services.atomic_output import atomic_output
+
+                    with atomic_output(path, {}) as staged:
+                        workbook.save(staged)
+                except (PermissionError, OSError) as exc:
+                    # S3.4.1 ⑧：文件被占用/不可写时友好错误（由格式隔离登记）
+                    raise RuntimeError(
+                        f"无法写入 Excel 文件 {path}——文件可能被其他程序占用或目录不可写: {exc}"
+                    ) from exc
+                files["xlsx"] = str(path)
 
     if outputs.get("parquet", False):
-        try:
-            import pyarrow as pa
-            import pyarrow.parquet as pq
-        except ImportError:
-            optional_warnings.append(
-                "Parquet output was requested but pyarrow is unavailable; install omnicrawler-platform[storage]"
-            )
-        else:
-            # S3.4.1 ③：parquet 保留原始类型（不再全 str 化），pyarrow 自动推断
-            from ..services.table_io._parquet import _parquet_chunk_table
+        with _isolated_format("parquet", format_failures, optional_warnings):
+            try:
+                import pyarrow as pa
+                import pyarrow.parquet as pq
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Parquet output was requested but pyarrow is unavailable; install omnicrawler-platform[storage]"
+                ) from exc
+            else:
+                # S3.4.1 ③：parquet 保留原始类型（不再全 str 化），pyarrow 自动推断
+                from ..services.table_io._parquet import _parquet_chunk_table
 
-            table = _parquet_chunk_table(records) if records else pa.table({"record_id": pa.array([], type=pa.string())})
-            path = output / "records.parquet"
-            pq.write_table(table, path, compression="zstd")
-            files["parquet"] = str(path)
+                table = _parquet_chunk_table(records) if records else pa.table({"record_id": pa.array([], type=pa.string())})
+                path = output / "records.parquet"
+                pq.write_table(table, path, compression="zstd")
+                files["parquet"] = str(path)
 
     if duckdb_plan is not None:
-        columns, declared_types, typed = duckdb_plan
-        path = output / "analytics.duckdb"
-        prior_db = final / path.name
-        if prior_db.is_file():
-            if Path(str(prior_db) + ".wal").exists():
-                raise ValueError("DuckDB delivery has pending writes; close the database and retry")
-            shutil.copy2(prior_db, path)  # preserve non-record tables in an existing delivery
-        placeholders = ", ".join("?" for _ in columns)
-        connection = duckdb.connect(str(path))
-        try:
-            connection.begin()
-            connection.execute("DROP TABLE IF EXISTS records")
-            connection.execute(f"CREATE TABLE records ({typed})")
-            if records:
-                # S3.4.1 ③：保留原始类型插入（不再全 str 化）
-                connection.executemany(
-                    f"INSERT INTO records VALUES ({placeholders})",
-                    [[row.get(key) for key in columns] for row in records],
+        with _isolated_format("duckdb", format_failures, optional_warnings):
+            columns, declared_types, typed = duckdb_plan
+            path = output / "analytics.duckdb"
+            prior_db = final / path.name
+            if prior_db.is_file():
+                if Path(str(prior_db) + ".wal").exists():
+                    raise ValueError("DuckDB delivery has pending writes; close the database and retry")
+                shutil.copy2(prior_db, path)  # preserve non-record tables in an existing delivery
+            placeholders = ", ".join("?" for _ in columns)
+            connection = duckdb.connect(str(path))
+            try:
+                connection.begin()
+                connection.execute("DROP TABLE IF EXISTS records")
+                connection.execute(f"CREATE TABLE records ({typed})")
+                if records:
+                    # S3.4.1 ③：保留原始类型插入（不再全 str 化）
+                    connection.executemany(
+                        f"INSERT INTO records VALUES ({placeholders})",
+                        [[row.get(key) for key in columns] for row in records],
+                    )
+                connection.commit()
+            except duckdb.ConversionException:
+                connection.rollback()
+                if not declared_types.keys() & set(columns):
+                    raise
+                format_failures["duckdb"] = "ConversionException: 部分数据无法转换为契约声明的列类型"
+                optional_warnings.append(
+                    "DuckDB 未更新：部分数据无法转换为契约声明的列类型。"
+                    "请查看日志中的类型冲突，并核对原始记录与字段契约。"
                 )
-            connection.commit()
-        except duckdb.ConversionException:
-            connection.rollback()
-            if not declared_types.keys() & set(columns):
-                raise
-            optional_warnings.append(
-                "DuckDB 未更新：部分数据无法转换为契约声明的列类型。"
-                "请查看日志中的类型冲突，并核对原始记录与字段契约。"
-            )
-        else:
-            files["duckdb"] = str(path)
-        finally:
-            connection.close()
+            else:
+                files["duckdb"] = str(path)
+            finally:
+                connection.close()
 
     # 复用本函数已解析好的 evidence —— 否则 build_quality_report 会再 SELECT
     # 一遍 records 并再 json.loads 一遍（2 万条实测多付 1 次读库 + 1 次解析）。
-    quality_report = build_quality_report(
-        config, state, run_id,
-        parsed_evidence=parsed_evidence,
-        parsed_data=parsed_data,
-        record_total=len(raw_records),
-        output_dir=output,
-    )
-    files["quality_report_json"] = quality_report["files"]["json"]
-    files["quality_report_html"] = quality_report["files"]["html"]
-    error_center = build_error_center(
-        state, output, run_id, sanitize=lambda report: privacy.sanitize(report, counts=redactions),
-    )
-    files["error_center_json"] = error_center["files"]["json"]
-    files["error_center_html"] = error_center["files"]["html"]
-    artifact_integrity = privacy.sanitize(verify_artifacts(state, run_id, workspace=config.workspace), counts=redactions)
-    integrity_path = output / "artifact_integrity.json"
-    integrity_path.write_text(
-        json.dumps(artifact_integrity, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    files["artifact_integrity"] = str(integrity_path)
+    # 辅助产物同样隔离：它们失败不得打死已交付的记录格式与 summary。
+    quality_report: dict[str, Any] = {}
+    with _isolated_format("quality_report", format_failures, optional_warnings):
+        quality_report = build_quality_report(
+            config, state, run_id,
+            parsed_evidence=parsed_evidence,
+            parsed_data=parsed_data,
+            record_total=len(raw_records),
+            output_dir=output,
+        )
+        files["quality_report_json"] = quality_report["files"]["json"]
+        files["quality_report_html"] = quality_report["files"]["html"]
+    error_center: dict[str, Any] = {}
+    with _isolated_format("error_center", format_failures, optional_warnings):
+        error_center = build_error_center(
+            state, output, run_id, sanitize=lambda report: privacy.sanitize(report, counts=redactions),
+        )
+        files["error_center_json"] = error_center["files"]["json"]
+        files["error_center_html"] = error_center["files"]["html"]
+    artifact_integrity: Any = {}
+    with _isolated_format("artifact_integrity", format_failures, optional_warnings):
+        artifact_integrity = privacy.sanitize(
+            verify_artifacts(state, run_id, workspace=config.workspace), counts=redactions
+        )
+        integrity_path = output / "artifact_integrity.json"
+        integrity_path.write_text(
+            json.dumps(artifact_integrity, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        files["artifact_integrity"] = str(integrity_path)
     # EU AI Act Art. 53(1)(d) 训练内容公开摘要（默认关闭）。
     # 之所以能按 run 维度给出可验证的事实：内容侧走 `artifacts` 表 + 已有的
     # `verify_artifacts`（逐文件重算 sha256），来源侧走 `source_url` 实测域名摘要
     # 与模板元数据里人工声明的 `source_urls`/`license`/`verified_at`。
     # 取不到的字段一律写 GAP + 理由，绝不写空白（空白会被读成"无需申报"）。
     if outputs.get("ai_act_summary", False):
-        from ..quality.training_content_summary import (
-            build_training_content_summary,
-            write_training_content_summary,
-        )
+        with _isolated_format("ai_act_summary", format_failures, optional_warnings):
+            from ..quality.training_content_summary import (
+                build_training_content_summary,
+                write_training_content_summary,
+            )
 
-        summary = build_training_content_summary(
-            state,
-            run_id,
-            workspace=config.workspace,
-            effective_config=dict(config.raw),
-        )
-        summary_path = output / "ai_act_training_summary.json"
-        write_training_content_summary(summary, summary_path)
-        files["ai_act_training_summary"] = str(summary_path)
+            summary = build_training_content_summary(
+                state,
+                run_id,
+                workspace=config.workspace,
+                effective_config=dict(config.raw),
+            )
+            summary_path = output / "ai_act_training_summary.json"
+            write_training_content_summary(summary, summary_path)
+            files["ai_act_training_summary"] = str(summary_path)
     # W3.2（§5.2 #6）：**「访问 N 页却只交付 M 条」必须可见**。
     # 两个数字**无条件**写进摘要（低于阈值时用户也能自己判断）；比值异常时另加一条告警，
     # 免得"只采到一点点"被当成正常完成悄悄交付。
@@ -910,9 +1051,20 @@ def _stage_delivery(config: AppConfig, state: StateStore, run_id: str | None,
             f"（{_MAX_CELL_CHARS} 字符），内容已截断。"
             "完整内容在 records.jsonl / 断点库里。"
         )
+    for _fmt, _cleaned in (("CSV", csv_cleaned), ("XLSX", xlsx_cleaned)):
+        if _cleaned["cells"]:
+            optional_warnings.append(
+                f"导出的 {_fmt} 有 {_cleaned['cells']} 个单元格含控制字符等 XML 非法字符，"
+                f"已清洗 {_cleaned['chars']} 个字符（保留正常文本）。"
+                "原文在 records.jsonl（JSON 转义）/ 断点库里；需要原文时请从那里取。"
+            )
     pages_visited = len(response_rows)
     records_delivered = len(records)
     delivery: dict[str, Any] = {
+        "format_failures": dict(format_failures),
+        "partial": bool(format_failures or record_errors),
+        "record_errors": record_errors,
+        "cleaned_illegal_chars": {"csv": dict(csv_cleaned), "xlsx": dict(xlsx_cleaned)},
         "pages_visited": pages_visited,
         "records_delivered": records_delivered,
         "records_per_page": (
@@ -958,22 +1110,53 @@ def _stage_delivery(config: AppConfig, state: StateStore, run_id: str | None,
     for mapping in (files, quality_report["files"], error_center["files"]):
         for key, value in mapping.items():
             mapping[key] = str(final / Path(value).relative_to(output))
+    # 集成（lane2×上游）：格式文件逐个发布、失败隔离登记（旧文件保留）；
+    # summary 最后发布，失败则回滚已发布文件（见 _DeliveryPublisher）。
+    publisher = _DeliveryPublisher(final, output)
+    name_to_key = {Path(value).relative_to(final): key for key, value in files.items()}
+    for name in dict.fromkeys([*(Path(item) for item in preserved), *names]):
+        try:
+            publisher.publish(name)
+        except Exception as exc:  # noqa: BLE001 - 单文件发布隔离边界
+            key = name_to_key.get(name)
+            reason = f"{type(exc).__name__}: {_failure_reason(exc)}"
+            if key is not None:
+                format_failures[key] = reason
+                files.pop(key, None)
+                quality_report["files"].pop(key, None)
+                error_center["files"].pop(key, None)
+                optional_warnings.append(
+                    f"{key} 导出失败（已隔离，其他已配置格式继续交付）：{reason}"
+                )
+            else:
+                optional_warnings.append(f"交付文件 {name} 发布失败（已隔离）：{reason}")
+            LOGGER.warning("交付文件 %s 发布失败，已隔离：%s", name, reason)
     summary = {
         "project": config.project_name, "run_id": run_id, "exported_at": utcnow(),
         "records": len(records), "responses": len(response_rows),
         "errors": len(error_rows),
         "delivery": delivery,
         "files": files, "warnings": optional_warnings, "quality": quality_report,
+        "format_failures": dict(format_failures),
+        "partial_delivery": bool(format_failures or record_errors),
         "column_path_overrides": column_path_overrides,
         "error_center": error_center,
         "artifact_integrity": artifact_integrity,
     }
     if privacy.enabled:
         summary["privacy"] = {"policy_sha256": privacy.fingerprint(), "counts": dict(redactions)}
+    # summary.json 是最可能被外发的文件之一：整体脱敏后再写（返回值同份）。
+    summary = redact_deep(summary)
     summary_path = output / "summary.json"
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        publisher.publish(Path(summary_path.name))
+    except BaseException:
+        publisher.rollback()
+        raise
     files["summary"] = str(final / summary_path.name)
-    _publish_delivery(final, output, [*(Path(name) for name in preserved), *names, Path(summary_path.name)])
+    # redact_deep 深拷贝后 summary["files"] 与 files 不再别名，须同步回填。
+    summary["files"]["summary"] = files["summary"]
     return summary
 
 

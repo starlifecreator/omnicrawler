@@ -350,9 +350,14 @@ def test_direct_plugin_transport_import_is_rejected_before_execution(tmp_path: P
         "approved_permissions": ["network"],
         "signature_policy": "developer",
     }
-    with pytest.raises(PermissionError, match="不得直接导入网络客户端"):
-        build_registry(config, EgressBroker(config, policy=_Policy()))
+    # 合并语义（ISSUE-05）：安全拒绝只隔离禁用该插件、不拖垮整跑，
+    # 但绝不放行执行——marker 不得出现，隔离台账必须明示类别。
+    registry = build_registry(config, EgressBroker(config, policy=_Policy()))
     assert not marker.exists()
+    isolated = registry.isolated_plugins()
+    assert len(isolated) == 1
+    assert isolated[0]["category"] == "permission_denied"
+    assert "不得直接导入网络客户端" in isolated[0]["error"]
 
 
 def test_failed_network_plugin_registration_revokes_issued_capability(tmp_path: Path) -> None:
@@ -372,9 +377,13 @@ def test_failed_network_plugin_registration_revokes_issued_capability(tmp_path: 
         "signature_policy": "developer",
     }
     broker = EgressBroker(config, policy=_Policy())
-    with pytest.raises(RuntimeError, match="registration failed"):
-        build_registry(config, broker)
+    # 合并语义（ISSUE-05）：注册失败隔离该插件；已发 capability 必须回收、
+    # 半成品注册必须回滚，隔离台账明示原因。
+    registry = build_registry(config, broker)
     assert broker._capability_counts == {}
+    assert "partial_source" not in registry.sources
+    isolated = registry.isolated_plugins()
+    assert len(isolated) == 1 and "registration failed" in isolated[0]["error"]
 
 
 def test_ai_provider_is_fail_closed_without_broker_and_audited_with_it(tmp_path: Path) -> None:

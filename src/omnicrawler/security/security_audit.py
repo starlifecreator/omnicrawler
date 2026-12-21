@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.safe_data import safe_json_loads
+from .audit_chain import GENESIS_HASH, record_hash
 from .redaction import is_sensitive_query_name
 
 #: 凭据**键名**必须以词边界起始。
@@ -204,6 +205,119 @@ def pii_summary(records: list[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
+def _verify_audit_segment(
+    path: Path,
+    *,
+    expected_seq: int | None,
+    prev_hash: str | None,
+) -> dict[str, Any]:
+    """校验一段 egress 审计 JSONL；返回段内结果与链尾状态。
+
+    ``expected_seq``/``prev_hash`` 为 ``None`` 表示段首是锚点（轮转后的
+    新段或旧格式之后的续链）：段首只验自身哈希，不断言它与已轮转走的
+    历史连续 —— 连续性由调用方把 ``.1`` 段接进来时一并校验。
+    """
+    broken: list[dict[str, Any]] = []
+    verified = 0
+    unchained = 0
+    total = 0
+    anchored_from_seq: int | None = None
+    if not path.is_file():
+        return {"broken": broken, "verified": 0, "unchained": 0, "total": 0,
+                "anchored_from_seq": None, "next_seq": expected_seq,
+                "last_hash": prev_hash}
+    for line_number, line in enumerate(
+        path.read_text(encoding="utf-8", errors="replace").splitlines(), 1
+    ):
+        if not line.strip():
+            continue
+        total += 1
+        item = safe_json_loads(line)
+        if not isinstance(item, dict):
+            broken.append({"file": path.name, "line": line_number,
+                           "problems": ["不是合法 JSON 对象（行被篡改或截断）"]})
+            continue
+        seq = item.get("seq")
+        if not isinstance(seq, int) or not isinstance(item.get("record_hash"), str) \
+                or not isinstance(item.get("prev_hash"), str):
+            # 旧格式记录：没有链字段，完整性无从证明 —— 如实计数，不判通过。
+            unchained += 1
+            continue
+        problems: list[str] = []
+        if expected_seq is None or (unchained and verified == 0
+                                    and anchored_from_seq is None):
+            # 段首锚点：轮转新段，或旧格式前缀之后的续链首条。
+            # 只验自身哈希；旧前缀已计 unchained，整体不会判 ok。
+            anchored_from_seq = seq
+            prev_hash = None
+        elif seq != expected_seq:
+            problems.append(f"序号不连续：期望 {expected_seq}，实际 {seq}")
+        if prev_hash is not None and item.get("prev_hash") != prev_hash:
+            problems.append("prev_hash 链接断裂")
+        payload = {key: value for key, value in item.items() if key != "record_hash"}
+        if record_hash(payload) != item.get("record_hash"):
+            problems.append("record_hash 重算不一致（载荷被篡改）")
+        if problems:
+            broken.append({"file": path.name, "line": line_number,
+                           "seq": seq, "problems": problems})
+        else:
+            verified += 1
+        expected_seq = seq + 1
+        prev_hash = str(item["record_hash"])
+    return {"broken": broken, "verified": verified, "unchained": unchained,
+            "total": total, "anchored_from_seq": anchored_from_seq,
+            "next_seq": expected_seq, "last_hash": prev_hash}
+
+
+def verify_egress_audit(path: Path) -> dict[str, Any]:
+    """ISSUE-15：egress 审计完整性校验入口（哈希链重放）。
+
+    检出并定位（文件 + 行号 + seq）：载荷篡改、prev_hash 断裂、
+    序号不连续、坏 JSON 行。旧格式无链记录计 ``unchained`` 且整体
+    ``ok=False``（无法证明完整性，不假装通过）；文件不存在/为空
+    是「无证据」而非篡改，``ok=True`` 且 ``state="empty"``。
+    轮转段 ``.1`` 存在时先验它、再把链尾接进当前段一并校验。
+    """
+    path = Path(path)
+    rotated = path.with_suffix(path.suffix + ".1")
+    segments: list[dict[str, Any]] = []
+    expected_seq: int | None = 1
+    prev_hash: str | None = GENESIS_HASH
+    if rotated.is_file():
+        first = _verify_audit_segment(rotated, expected_seq=None, prev_hash=None)
+        segments.append(first)
+        expected_seq = first["next_seq"]
+        prev_hash = first["last_hash"]
+    current = _verify_audit_segment(
+        path, expected_seq=expected_seq, prev_hash=prev_hash
+    )
+    segments.append(current)
+    broken = [item for segment in segments for item in segment["broken"]]
+    verified = sum(segment["verified"] for segment in segments)
+    unchained = sum(segment["unchained"] for segment in segments)
+    total = sum(segment["total"] for segment in segments)
+    if total == 0:
+        state = "empty"
+    elif broken:
+        state = "broken"
+    elif unchained:
+        state = "unchained_legacy"
+    elif segments[0]["anchored_from_seq"] not in (None, 1):
+        state = "anchored_segment"
+    else:
+        state = "verified"
+    return {
+        "ok": not broken and unchained == 0,
+        "state": state,
+        "audit_file": str(path),
+        "total": total,
+        "verified": verified,
+        "unchained": unchained,
+        "anchored_from_seq": segments[0]["anchored_from_seq"],
+        "broken": broken,
+    }
+
+
 def egress_audit_report(path: Path) -> dict[str, Any]:
     """Summarise the redacted, append-only task network boundary log."""
 
@@ -240,8 +354,11 @@ def egress_audit_report(path: Path) -> dict[str, Any]:
                     boundaries[(parts.scheme, parts.hostname.casefold(), port)] += 1
             if event == "sdk_transport_boundary":
                 sdk_boundaries[str(item.get("transport", "unknown"))] += 1
+    integrity = verify_egress_audit(path)
     return {
-        "ok": invalid_lines == 0,
+        # ok 同时要求行可解析且哈希链完整：篡改过的审计不得报 ok。
+        "ok": invalid_lines == 0 and integrity["ok"],
+        "integrity": integrity,
         "audit_file": str(path),
         "event_count": sum(events.values()),
         "events": dict(sorted(events.items())),

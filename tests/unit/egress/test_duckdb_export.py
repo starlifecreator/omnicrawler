@@ -180,7 +180,9 @@ class TestDuckDBExport:
             conn.close()
 
     def test_duckdb_export_rejects_invalid_column(self, tmp_path: Path) -> None:
-        """Column names with special characters should raise ValueError."""
+        """Invalid column names reject DuckDB only (ISSUE-04 format isolation):
+        the failure is recorded in summary.format_failures, other formats and
+        summary still deliver, and no DuckDB file is produced."""
         try:
             import duckdb  # noqa: F401
         except ImportError:
@@ -191,8 +193,11 @@ class TestDuckDBExport:
             run_id = state.start_run("duckdb_test", str(config_path))
             # Insert a record with an invalid column name (contains a dot from flattening)
             _insert_record(state, run_id, {"valid_col": "ok", "bad.name": "evil"})
-            with pytest.raises(ValueError, match="Invalid DuckDB column name"):
-                export_all(config, state, run_id)
+            summary = export_all(config, state, run_id)
+        assert "duckdb" not in summary["files"]
+        assert "Invalid DuckDB column name" in summary["format_failures"]["duckdb"]
+        assert summary["partial_delivery"] is True
+        assert Path(summary["files"]["summary"]).is_file()
 
     def test_duckdb_export_none_values(self, tmp_path: Path) -> None:
         """None values in data should be handled gracefully by DuckDB export."""

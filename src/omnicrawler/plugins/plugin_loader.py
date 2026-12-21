@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,14 @@ from .plugin_signature import (
 from .plugin_trust_prompt import TrustPrompter
 
 LOGGER = logging.getLogger(__name__)
+
+#: ISSUE-16.1：只能被配置显式引用的扩展点。插件若只声明这些类型、
+#: 且本次运行配置没有引用它的 id，则跳过验签/注册（不付加载成本）。
+#: hook/ui/background/view/resource_provider 是隐式触发，永不按未引用跳过。
+_EXPLICIT_REFERENCE_TYPES = frozenset({
+    "source", "fetcher", "processor", "parser", "extractor",
+    "exporter", "transformer", "auth_provider",
+})
 
 # S2.5.41：插件模块加载缓存——同一文件（mtime 未变）只 exec_module 一次，
 # 多 Pipeline 不再重复编译执行插件代码。键 = (路径, mtime_ns)。
@@ -127,6 +136,65 @@ def _version(value: str) -> tuple[int, ...]:
         parts.append(int(digits or 0))
     return tuple(parts)
 
+def classify_plugin_load_failure(exc: BaseException) -> tuple[str, str]:
+    """把单插件加载失败归类为 (category, 可行动提示)。
+
+    ISSUE-05：隔离降级必须明示原因类别，且安全拒绝（未签名/未信任/路径外/
+    权限未批）只禁用该插件、绝不放行。类别供运行摘要 warnings 与 GUI 共用，
+    不靠用户读异常栈猜根因。
+    """
+    message = str(exc)
+    if "禁止加载项目目录之外" in message:
+        return "path_outside_project", "把插件移到项目目录内（plugins/ 或 plugins_installed/），或显式配置 plugins.allow_external_paths"
+    if "未在本地信任列表" in message or "未在信任列表" in message:
+        return "creator_untrusted", "确认作者身份后把创作者加入本地信任列表，或从市场安装维护者签名版本；未信任前不会加载"
+    if "签名" in message or type(exc).__name__ == "PluginSignatureError":
+        return "unsigned_or_bad_signature", "从 OmniCrawler 市场安装已签名版本；未签名插件不会加载（安全拒绝不降级放行）"
+    if isinstance(exc, ModuleNotFoundError) or "依赖无法提供" in message or "依赖" in message and "无法" in message:
+        return "dependency_unavailable", "补齐该插件声明的依赖（市场组件/依赖中心），或停用该插件"
+    if isinstance(exc, PermissionError):
+        return "permission_denied", "核对该插件的权限授权（plugins.permission_grants）与静态预检提示"
+    return "load_failed", "查看插件错误详情修复或停用该插件；其余插件与采集不受影响"
+
+
+#: 注册表里插件加载可能写入的容器——隔离回滚时整表恢复。
+_REGISTRY_BUCKETS = (
+    "sources", "fetchers", "processors", "exporters", "auth_providers",
+    "parsers", "extractors", "transformers", "resource_providers",
+    "declarative_views", "themes", "ui_actions", "ui_panels", "backgrounds",
+)
+
+
+def _snapshot_registry(registry: Registry) -> dict[str, Any]:
+    return {
+        "buckets": {name: dict(getattr(registry, name)) for name in _REGISTRY_BUCKETS},
+        "hooks": {name: list(callbacks) for name, callbacks in registry.hooks.items()},
+        "plugins": list(registry.plugins),
+        "status_widgets": list(registry.status_widgets),
+        "resources": list(registry._resources),
+    }
+
+
+def _restore_registry(registry: Registry, snapshot: dict[str, Any]) -> None:
+    """单插件加载失败时回滚其半成品注册，隔离才算真的隔离。"""
+    for name, bucket in snapshot["buckets"].items():
+        getattr(registry, name).clear()
+        getattr(registry, name).update(bucket)
+    registry.hooks.clear()
+    registry.hooks.update(snapshot["hooks"])
+    registry.plugins[:] = snapshot["plugins"]
+    registry.status_widgets[:] = snapshot["status_widgets"]
+    for resource in registry._resources:
+        if not any(resource is kept for kept in snapshot["resources"]):
+            close = getattr(resource, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - 回滚清理失败不掩盖原始加载错误
+                    LOGGER.warning("隔离回滚时关闭插件资源失败", exc_info=True)
+    registry._resources[:] = snapshot["resources"]
+
+
 def load_local_plugins(
     registry: Registry,
     paths: list[str],
@@ -138,6 +206,7 @@ def load_local_plugins(
     approved_permissions: tuple[str, ...] = (),
     permission_grants: dict[str, Any] | None = None,
     enabled_market_plugins: set[str] | None = None,
+    referenced_plugin_ids: set[str] | None = None,
     ast_allowed_patterns: tuple[str, ...] = (),
     signature_policy: str = SIGNATURE_POLICY_STRICT,
     trust_prompter: TrustPrompter | None = None,
@@ -168,7 +237,8 @@ def load_local_plugins(
             # 插件自己 import，游离 .py（conftest.py/test_*.py/编辑器临时文件）不当作插件，
             # 记为 error 跳过——避免单文件残留打挂整批加载。
             entries: list[Path] = []
-            stray: list[str] = []
+            stray_nested: list[str] = []
+            stray_root: list[str] = []
             walk_errors: list[OSError] = []
             for directory, dirnames, filenames in os.walk(
                 candidate, topdown=True, onerror=walk_errors.append, followlinks=False
@@ -182,23 +252,64 @@ def load_local_plugins(
                     if filename == "plugin.py":
                         entries.append(path)
                     elif "tests" not in path.relative_to(candidate).parts:
-                        stray.append(str(path))
-            expanded.extend(str(path) for path in entries)
+                        # ISSUE-16.5：插件目录内的辅助模块是正常形态，
+                        # 只计数汇总（info）；候选根目录下的游离 .py 才
+                        # 可能是「想当插件却放错位置」，保留 warning。
+                        if len(path.relative_to(candidate).parts) == 1:
+                            stray_root.append(str(path))
+                        else:
+                            stray_nested.append(str(path))
+            for entry in entries:
+                # ISSUE-16.1：市场布局 <plugins_installed>/<id>/plugin.py
+                # 未启用的插件在**读取文件之前**跳过，不付读盘/AST 预检成本。
+                # 目录名与元数据 id 不一致的异形布局不预跳过，仍走
+                # _load_local_plugin 内的启用判定（不误杀）。
+                if enabled_market_plugins is not None:
+                    parts = entry.relative_to(candidate).parts
+                    market_id = None
+                    if candidate.name == MARKET_DIR_NAME and len(parts) == 2:
+                        market_id = parts[0]
+                    elif MARKET_DIR_NAME in parts:
+                        index = parts.index(MARKET_DIR_NAME)
+                        if len(parts) == index + 3:
+                            market_id = parts[index + 1]
+                    if market_id is not None and market_id not in enabled_market_plugins:
+                        registry.plugin_load_stats["skipped_unenabled"] += 1
+                        registry.record_error(
+                            str(entry),
+                            f"skipped: 市场插件 {market_id} 未在当前项目启用",
+                            level="skipped",
+                        )
+                        continue
+                expanded.append(str(entry))
             for error in walk_errors:
+                category, action = classify_plugin_load_failure(error)
                 registry.record_error(
                     str(getattr(error, "filename", None) or candidate),
                     f"{type(error).__name__}: {error}",
+                    level="isolated", category=category, action=action,
                 )
             if walk_errors and not fail_open:
                 raise walk_errors[0]
-            if stray:
+            registry.plugin_load_stats["stray_files_ignored"] += (
+                len(stray_nested) + len(stray_root)
+            )
+            if stray_nested:
+                LOGGER.info(
+                    "目录模式忽略 %d 个非入口 .py 文件（插件辅助模块由插件自行 import）",
+                    len(stray_nested),
+                )
+            if stray_root:
                 LOGGER.warning(
-                    "目录模式忽略非入口 .py 文件（辅助模块请由插件自行 import，游离文件请移出插件目录）: %s",
-                    ", ".join(stray[:10]),
+                    "插件目录根下有 %d 个非入口 .py 文件未被加载"
+                    "（目录模式只认 <插件id>/plugin.py；单文件插件请在 plugins.paths 中显式列出）: %s",
+                    len(stray_root), ", ".join(stray_root[:3]),
                 )
             continue
         expanded.append(value)
     for index, value in enumerate(expanded):
+        snapshot = _snapshot_registry(registry)
+        started = time.perf_counter()
         try:
             _load_local_plugin(
                 registry,
@@ -209,6 +320,7 @@ def load_local_plugins(
                 approved_permissions,
                 permission_grants,
                 enabled_market_plugins,
+                referenced_plugin_ids,
                 len(expanded) == 1,
                 ast_allowed_patterns,
                 signature_policy,
@@ -217,9 +329,33 @@ def load_local_plugins(
                 egress,
             )
         except Exception as exc:
+            # ISSUE-05：单插件失败只禁用该插件（回滚半成品注册），
+            # 安全拒绝在此同样只隔离、不放行；整跑终态由调用方据
+            # level="isolated" 台账降为 partial_success 并列明。
+            _restore_registry(registry, snapshot)
             if not fail_open:
                 raise
-            registry.record_error(str(value), f"{type(exc).__name__}: {exc}")
+            category, action = classify_plugin_load_failure(exc)
+            LOGGER.warning("插件已隔离禁用（%s）: %s（%s）", category, value, exc)
+            registry.record_error(
+                str(value), f"{type(exc).__name__}: {exc}",
+                level="isolated", category=category, action=action,
+            )
+        finally:
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            stats = registry.plugin_load_stats
+            stats["load_ms_total"] = round(float(stats["load_ms_total"]) + elapsed_ms, 3)
+            entry_path = Path(value)
+            label = entry_path.parent.name if entry_path.name == "plugin.py" else entry_path.stem
+            stats["per_plugin_ms"][label] = round(elapsed_ms, 3)
+    stats = registry.plugin_load_stats
+    if expanded or stats["skipped_unenabled"] or stats["skipped_unreferenced"]:
+        LOGGER.info(
+            "插件加载汇总：加载 %d，跳过未启用 %d、未引用 %d，忽略非入口文件 %d，总耗时 %.1f ms",
+            stats["loaded"], stats["skipped_unenabled"],
+            stats["skipped_unreferenced"], stats["stray_files_ignored"],
+            float(stats["load_ms_total"]),
+        )
 
 def _load_local_plugin(
     registry: Registry,
@@ -230,6 +366,7 @@ def _load_local_plugin(
     approved_permissions: tuple[str, ...],
     permission_grants: dict[str, Any] | None,
     enabled_market_plugins: set[str] | None,
+    referenced_plugin_ids: set[str] | None,
     allow_legacy_permissions: bool,
     ast_allowed_patterns: tuple[str, ...],
     signature_policy: str,
@@ -269,10 +406,28 @@ def _load_local_plugin(
         or (path.parent.name if path.name == "plugin.py" else path.stem)
     )
     if is_market and enabled_market_plugins is not None and plugin_id not in enabled_market_plugins:
+        registry.plugin_load_stats["skipped_unenabled"] += 1
         registry.record_error(
             str(path), f"skipped: 市场插件 {plugin_id} 未在当前项目启用", level="skipped"
         )
         return
+    # ISSUE-16.1：已启用但本次运行未引用的显式扩展点插件，在验签/注册
+    # 之前跳过 —— 全装插件不再为用不到的能力付验签与注册成本。
+    # 无 plugin_types 声明（契约 1 register 隐式注册）不跳过。
+    if referenced_plugin_ids is not None and plugin_id not in referenced_plugin_ids:
+        declared_types = {
+            str(item).casefold()
+            for item in (preflight_metadata.get("plugin_types") or [])
+        }
+        if declared_types and declared_types <= _EXPLICIT_REFERENCE_TYPES:
+            registry.plugin_load_stats["skipped_unreferenced"] += 1
+            registry.record_error(
+                str(path),
+                f"skipped: 插件 {plugin_id} 本次运行未被引用"
+                f"（类型 {sorted(declared_types)}），跳过验签与注册",
+                level="skipped",
+            )
+            return
     version = str(preflight_metadata.get("version") or "0.0.0")
     artifact_sha256 = _permission_artifact_sha256(path, plugin_bytes)
     creator_fingerprint = _declared_creator_fingerprint(path)
@@ -752,6 +907,7 @@ def _load_local_plugin(
         registry.plugins.append(
             static_meta if static_meta is not None else PluginMetadata(plugin_id, description="contract-2 subprocess plugin")
         )
+        registry.plugin_load_stats["loaded"] += 1
         return
 
     LOGGER.warning(
@@ -859,6 +1015,7 @@ def _load_local_plugin(
             egress.revoke_capability(capability)
         raise
     registry.plugins.append(metadata)
+    registry.plugin_load_stats["loaded"] += 1
 
 def _signature_accepts(signature: inspect.Signature, *arguments: Any) -> bool:
     try:

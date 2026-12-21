@@ -14,6 +14,7 @@ from ..core.utils import atomic_write
 from ..plugins.plugin_runtime import run_exporter
 from ..quality.delivery_privacy import DeliveryPrivacy, delivery_privacy, delivery_privacy_session
 from ..runtime.resource_profiles import profile_for
+from ..security.redaction import redact_deep, redact_exception_text
 from ._mixin_base import _PipelineBase
 from .export_receipts import capture_export_receipts, export_receipts_match
 from .primary_delivery_custody import guard_configured_primary
@@ -38,6 +39,37 @@ def _export_error_code(exc: Exception) -> str:
                 "E_UNSUPPORTED_ENV"}:
         return code
     return "invalid_input" if isinstance(exc, ValueError) else "exporter_failed"
+
+
+def classify_zero_records(
+    *, processed: int, error_texts: list[str], notices: list[dict[str, Any]],
+    pdf_summary: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """零记录原因分类与下一步（ISSUE-09）：不让用户猜是登录/插件/无内容。"""
+    joined = "\n".join(error_texts).lower()
+    codes = {str(item.get("code", "")) for item in notices}
+    if "confirmed_empty" in codes:
+        return {"category": "confirmed_empty", "message": "页面明确声明列表为空，已确认无内容。",
+                "action": "无需处理；如预期有内容，请确认种子 URL 与筛选条件。"}
+    if any(token in joined for token in ("http 401", "401 unauthorized", "需要登录", "重新登录",
+                                          "session_expired", "login_failed", "登录请求被")):
+        return {"category": "login_required", "message": "目标需要登录或凭据已失效，本轮未拿到内容。",
+                "action": "在任务的登录/凭据配置里添加 secret:// 凭据引用或浏览器登录会话后重试。"}
+    if any(token in joined for token in ("插件未安装", "未在信任列表", "签名", "plugin", "未加载")):
+        return {"category": "plugin_required", "message": "所需插件未安装或未受信任，内容未交付。",
+                "action": "在插件/市场里安装所需插件并完成信任确认后重试。"}
+    pdf_text = json.dumps(pdf_summary, ensure_ascii=False).lower() if pdf_summary else ""
+    if "pdf" in joined or pdf_summary:
+        return {"category": "pdf_no_delivery", "message": "抓到了 PDF 但未交付文本记录。",
+                "action": "确认 PDF 处理已启用、文档插件已安装并受信任；扫描件还需启用 OCR。"}
+    if error_texts:
+        return {"category": "fetch_or_extract_failed", "message": "请求或提取失败，未交付记录。",
+                "action": "查看错误中心（error_center）里与根因对应的建议后重试。"}
+    if processed > 0:
+        return {"category": "page_no_content", "message": "页面已抓取但未提取到记录。",
+                "action": "确认页面确有目标内容；动态页开启浏览器渲染，列表页设置 item_selector/fields。"}
+    return {"category": "no_pages_processed", "message": "本轮没有成功处理任何页面。",
+            "action": "确认种子 URL 可达、未被 robots/范围策略拦截，并查看错误中心。"}
 
 
 class _PipelineExports(_PipelineBase):
@@ -181,7 +213,7 @@ class _PipelineExports(_PipelineBase):
                 tolerated = exporter_raised and name in optional and retry_exporter is None
                 code = _export_error_code(exc)
                 attempts[name].update(status="failed", reason=code)
-                self.state.fail_export(idempotency_key, f"{code}: 附加导出器未能完成交付" if tolerated else str(exc))
+                self.state.fail_export(idempotency_key, f"{code}: 附加导出器未能完成交付" if tolerated else redact_exception_text(str(exc)))
                 if not tolerated:
                     saved: dict[str, Any] = {"delivery_outcome": {"status": "failed", "primary": primary,
                                                                    "exporters": attempts}}
@@ -211,11 +243,21 @@ class _PipelineExports(_PipelineBase):
         primary_result["plugin_exporters"] = {
             name: value for name, value in results.items() if name != primary
         }
-        if len(names) > 1:
+        # 主导出器内部的格式隔离失败（ISSUE-04）同样是部分交付：
+        # 即使只有一个导出器，也必须让整轮状态降为 partial_success，
+        # 不得用 succeeded 掩盖某个已配置格式未交付。
+        primary_format_failures = primary_result.get("format_failures")
+        has_format_failures = isinstance(primary_format_failures, dict) and bool(primary_format_failures)
+        if len(names) > 1 or has_format_failures:
             primary_result["delivery_outcome"] = {
-                "status": "partial_success" if any(a["status"] == "failed" for a in attempts.values()) else "succeeded",
+                "status": "partial_success" if (
+                    has_format_failures
+                    or any(a["status"] == "failed" for a in attempts.values())
+                ) else "succeeded",
                 "primary": primary, "exporters": attempts,
             }
+            if has_format_failures:
+                primary_result["delivery_outcome"]["format_failures"] = dict(primary_format_failures)
             if retry_exporter is not None:
                 primary_result["delivery_outcome"].update(scope="retry", run_id=run_id)
         if validation_reports:
@@ -272,11 +314,61 @@ class _PipelineExports(_PipelineBase):
             from ..pipeline_ops.record_batch_retry import settle_retried_frontier
 
             settle_retried_frontier(self.state, run_id)
+        # ISSUE-05/06：被隔离的插件 / PDF 零记录等问题不得被 succeeded 掩盖。
+        # warnings 与 isolated_plugins 进摘要，终态降 partial_success。
+        # （集成顺序：先上游 settle——它要求 status 仍为 succeeded——再降级。）
+        isolated = self.registry.isolated_plugins()
+        warnings: list[str] = [
+            f"插件已隔离禁用（{item.get('category', 'load_failed')}）: {item.get('path', '')}"
+            f"——{item.get('error', '')}；下一步：{item.get('action', '')}"
+            for item in isolated
+        ]
+        warnings.extend(getattr(self, "_run_warnings", []) or [])
+        if warnings and status == "succeeded":
+            status = "partial_success"
         self.metrics.record_stage("export", time.monotonic() - export_started)
         summary: dict[str, Any] = {
             "run_id": run_id, "status": status, "processed": processed,
             **self.state.stats(run_id), "export": exported, "pdf": pdf_summary,
         }
+        # ISSUE-07/09/10：交付形态明示、预算语义与零记录分类进 summary，
+        # GUI/CLI/导出摘要读同一份，不再只有「0 条」一个数字。
+        notices = list(getattr(self, "_delivery_notices", []) or [])
+        summary["delivery_notices"] = notices
+        summary["budget"] = dict(getattr(self, "_run_budget", {}) or {})
+        # 集成：lane5 交付警告与上方 lane3 隔离警告合并，不得互相遮蔽。
+        delivery_warnings: list[str] = [
+            f"{item.get('message', '')} {item.get('action', '')}".strip()
+            for item in notices if item.get("code") == "whole_page_delivery"
+        ]
+        if summary["budget"].get("request_budget_exhausted"):
+            delivery_warnings.append(
+                f"请求预算已用尽：尝试 {summary['budget'].get('attempted')} 次"
+                f"（crawl.max_requests={summary['budget'].get('max_requests')}，含失败），"
+                f"成功交付 {processed} 页（crawl.max_pages={summary['budget'].get('max_pages')}）。"
+                "如需更多页面请调大 max_pages/max_requests 后重试。"
+            )
+        if not _as_int(summary.get("records")):
+            try:
+                error_rows = self.state.rows(
+                    "SELECT error_type, message FROM errors WHERE run_id=? ORDER BY id LIMIT 50",
+                    (run_id,),
+                )
+                error_texts = [f"{row['error_type']} {row['message']}" for row in error_rows]
+            except Exception:  # noqa: BLE001 - 诊断读取失败不阻断交付汇总
+                error_texts = []
+            diagnosis = classify_zero_records(
+                processed=processed, error_texts=error_texts,
+                notices=notices, pdf_summary=pdf_summary,
+            )
+            summary["zero_record_diagnosis"] = diagnosis
+            delivery_warnings.append(f"零记录原因（{diagnosis['category']}）：{diagnosis['message']} {diagnosis['action']}")
+            if status == "succeeded" and diagnosis["category"] in {
+                "login_required", "plugin_required", "pdf_no_delivery",
+            }:
+                status = "partial_success"
+                summary["status"] = status
+        summary["warnings"] = warnings + delivery_warnings
         summary["coverage"] = self.state.discovery_coverage(run_id, limit=20)
         if batch_retry is not None:
             summary["batch_retry"] = batch_retry["payload"]
@@ -293,6 +385,8 @@ class _PipelineExports(_PipelineBase):
         summary["resource_profile"] = profile_for(self.config).to_dict()
         summary["metrics"] = self.metrics.write(self.workspace / "output", self.workspace)
         summary["plugins"] = self.registry.describe()
+        summary["isolated_plugins"] = isolated
+        summary["warnings"] = warnings + delivery_warnings
         summary["storage"] = self.record_sinks.status()
         summary["storage_warnings"] = summary["storage"]["recent_errors"]
         from ..services.record_notifications import dispatch, report
@@ -326,6 +420,11 @@ class _PipelineExports(_PipelineBase):
     def _write_pipeline_summary(self, summary: dict[str, Any]) -> dict[str, Any]:
         summary_path = self.workspace / "output" / "pipeline_summary.json"
         summary["pipeline_summary"] = str(summary_path)
+        # ★ summary 同时进文件、stdout 与回调：写出前整体脱敏（原地替换，
+        #   三个面同一份），异常文本/query token 不得随摘要外发。
+        redacted = redact_deep(summary)
+        summary.clear()
+        summary.update(redacted)
         atomic_write(
             summary_path,
             json.dumps(summary, ensure_ascii=False, indent=2, default=str).encode("utf-8"),

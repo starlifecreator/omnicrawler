@@ -199,8 +199,13 @@ def build_run_summary_card(
     else:
         records = _as_int(summary.get("records"))
         pages = _as_int(summary.get("responses")) or _as_int(summary.get("processed"))
-        card.append((f"{CARD_PREFIX} " + _("拿到：记录 {0} 条 · 页面 {1} 页").format(records, pages),
-                     "info"))
+        line = f"{CARD_PREFIX} " + _("拿到：记录 {0} 条 · 页面 {1} 页").format(records, pages)
+        diagnosis = summary.get("zero_record_diagnosis")
+        if not records and isinstance(diagnosis, dict) and diagnosis.get("message"):
+            line += " · " + str(diagnosis["message"]) + " " + str(diagnosis.get("action", ""))
+            card.append((line, "warn"))
+        else:
+            card.append((line, "info"))
 
     # ---- 漏了 ----
     #

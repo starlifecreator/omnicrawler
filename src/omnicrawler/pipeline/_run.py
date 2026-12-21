@@ -29,6 +29,7 @@ from ..runtime.resource_profiles import effective_concurrency
 from ..runtime.resources import ResourceLimitError
 from ..security.paths import require_workspace_path
 from ..security.policy import is_private_target
+from ..security.redaction import redact_exception_text, redact_url_for_storage
 from ..services.progress import ProgressTracker, StageSpec, TaskProgressEvent
 from ..state.state_store_queue import PaginationTurns
 from ._mixin_base import _PipelineBase
@@ -66,6 +67,18 @@ _PIPELINE_STAGES = (
     StageSpec(name="extract", weight=3.0, display_name="结构化提取（Extract）", has_items=True),
     StageSpec(name="export",  weight=2.0, display_name="结果导出（Export）",  has_items=False),
 )
+
+
+def default_max_requests(max_pages: int) -> int:
+    """请求预算缺省值（ISSUE-10）：失败请求单列上限，不再是 max_pages×5。
+
+    ``max_pages`` 是成功交付页目标；``max_requests`` 是含失败的总尝试上限。
+    缺省给成功目标留有限失败余量：小预算 +2、大预算至多 +20，
+    避免 max_pages=2 时实际发出 10 个请求。显式配置 crawl.max_requests 可覆盖。
+    """
+    if max_pages <= 0:
+        return 1
+    return max_pages + min(20, max(2, max_pages // 2))
 
 
 class _PipelineRun(_PipelineBase):
@@ -134,7 +147,10 @@ class _PipelineRun(_PipelineBase):
             from ..sources.frameworks import run_scrapy
             return run_scrapy(self.config, should_stop=should_stop)
 
-        max_requests = int(crawl.get("max_requests", max(1, limit * 5)))
+        self._run_warnings = []
+        # 集成（lane5×上游）：max_requests 按上游提前解析，缺省值用 lane5
+        # default_max_requests（有限失败余量，不再 max_pages×5）。
+        max_requests = int(crawl.get("max_requests", default_max_requests(limit)))
         if max_requests < 1:
             raise ValueError(f"max_requests 不能小于 1: {max_requests}")
         # 进度协议初始化：task_id 先用 project_name，run_id 生成后再补
@@ -222,11 +238,11 @@ class _PipelineRun(_PipelineBase):
             )
             self.metrics.record_stage("setup", time.monotonic() - setup_started)
         except Exception as exc:
-            tracker.fail(f"setup failed: {exc}")
+            tracker.fail(f"setup failed: {redact_exception_text(str(exc))}")
             self.state.add_error(run_id, None, "setup", exc, retryable=False)
             self.diagnostics.failure(run_id, "setup", exc)
             self._emit("on_error", run_id=run_id, stage="setup", error=exc, request=None)
-            summary = {"run_id": run_id, "status": "failed", "processed": 0, "error": str(exc), **self.state.stats(run_id)}
+            summary = {"run_id": run_id, "status": "failed", "processed": 0, "error": redact_exception_text(str(exc)), **self.state.stats(run_id)}
             self._write_pipeline_summary(summary)
             self.state.finish_run(run_id, "failed", summary)
             raise
@@ -245,6 +261,12 @@ class _PipelineRun(_PipelineBase):
         pagination = PaginationTurns(rotation["after"]) if strategy == "priority" and rotation else None
         maximum_depth = int(crawl.get("max_depth", 3))
         attempts = int(self.config.section("http").get("retries", 3))
+        self._delivery_notices = []
+        self._run_budget = {
+            "max_pages": limit, "max_requests": max_requests,
+            "attempted": 0, "processed": 0, "failed_attempts": 0,
+            "semantics": "max_pages=成功交付页目标；max_requests=含失败的总派发上限（单请求内重试不另计）",
+        }
         # A-P2-1：退出路径 drain 总超时（默认 30s）；超时后取消在途 future 并安全收尾。
         drain_timeout = max(1.0, float(crawl.get("drain_timeout_seconds", 30)))
         processed = 0
@@ -303,7 +325,7 @@ class _PipelineRun(_PipelineBase):
                 )
                 processed += 1
                 extract_processed += 1
-                LOGGER.info("[%s/%s] %s %s", processed, limit, result.status, result.final_url)
+                LOGGER.info("[%s/%s] %s %s", processed, limit, result.status, redact_url_for_storage(result.final_url))
                 tracker.set_item_progress(processed, limit)
                 if tracker._current_stage != "extract":
                     tracker.begin_stage("extract", expected_items=extract_expected_items)
@@ -324,7 +346,7 @@ class _PipelineRun(_PipelineBase):
             except CancelledError:
                 # A-P2-1：drain 总超时取消的在途任务退回 pending，不记失败、不污染终态聚合。
                 self.state.mark_done(request.fingerprint, status="pending")
-                LOGGER.info("在途任务被收尾超时取消，退回待处理: %s", request.url)
+                LOGGER.info("在途任务被收尾超时取消，退回待处理: %s", redact_url_for_storage(request.url))
                 return
             except (PermissionError, PolicyBlockedError) as exc:
                 if isinstance(exc, TaskStoppedError) and self.run_control.read().get("stop_requested"):
@@ -333,19 +355,19 @@ class _PipelineRun(_PipelineBase):
                     # 宁可下次运行再判一次，也不要静默丢失这部分 URL。
                     status = "cancelled"
                     self.state.mark_done(request.fingerprint, status="pending")
-                    LOGGER.info("出网已按请求停用，%s 退回待处理", request.url)
+                    LOGGER.info("出网已按请求停用，%s 退回待处理", redact_url_for_storage(request.url))
                     return
-                self.state.mark_done(request.fingerprint, status="blocked", error=str(exc))
+                self.state.mark_done(request.fingerprint, status="blocked", error=redact_exception_text(str(exc)))
                 self.state.add_error(run_id, request, "policy", exc, retryable=False)
                 self.diagnostics.failure(run_id, "policy", exc, request=request)
-                LOGGER.warning("已拦截 %s: %s", request.url, exc)
+                LOGGER.warning("已拦截 %s: %s", redact_url_for_storage(request.url), redact_exception_text(str(exc)))
                 self.metrics.increment("omnicrawler_failures_total", stage="policy", error=type(exc).__name__)
                 self._emit("on_error", run_id=run_id, stage="policy", error=exc, request=request)
             except ExtractionError as exc:
                 self.state.add_error(run_id, request, "extract", exc, retryable=False)
-                self.state.mark_done(request.fingerprint, status="failed", error=str(exc))
+                self.state.mark_done(request.fingerprint, status="failed", error=redact_exception_text(str(exc)))
                 self.diagnostics.failure(run_id, "extract", exc, request=request)
-                LOGGER.error("提取失败 %s: %s: %s", request.url, type(exc).__name__, exc)
+                LOGGER.error("提取失败 %s: %s: %s", redact_url_for_storage(request.url), type(exc).__name__, redact_exception_text(str(exc)))
                 self.metrics.increment("omnicrawler_failures_total", stage="extract", error=type(exc).__name__)
                 self._emit("on_error", run_id=run_id, stage="extract", error=exc, request=request)
             except Exception as exc:  # Per-URL isolation and retry boundary.
@@ -356,7 +378,7 @@ class _PipelineRun(_PipelineBase):
                 self.state.add_error(run_id, request, "fetch", exc, retryable=info.retryable)
                 self.state.mark_failed(request, exc, attempts, retryable=info.retryable)
                 self.diagnostics.failure(run_id, "fetch", exc, request=request)
-                LOGGER.error("抓取失败 %s: %s: %s", request.url, type(exc).__name__, exc)
+                LOGGER.error("抓取失败 %s: %s: %s", redact_url_for_storage(request.url), type(exc).__name__, redact_exception_text(str(exc)))
                 self.metrics.increment("omnicrawler_failures_total", stage="fetch", error=type(exc).__name__)
                 self._emit("on_error", run_id=run_id, stage="fetch", error=exc, request=request)
 
@@ -424,7 +446,7 @@ class _PipelineRun(_PipelineBase):
                     resource_snapshot = self.resource_guard.check()
                 except ResourceLimitError as exc:
                     status = "failed"
-                    tracker.fail(f"resource exceeded: {exc}")
+                    tracker.fail(f"resource exceeded: {redact_exception_text(str(exc))}")
                     self.state.add_error(run_id, None, "resources", exc, retryable=True)
                     self.diagnostics.failure(run_id, "resources", exc)
                     self.metrics.increment(
@@ -526,7 +548,14 @@ class _PipelineRun(_PipelineBase):
 
             adaptive = {"enabled": admission.enabled, "maximum": admission.maximum, "final": admission.current, "adjustments": admission.audit}
             self.state.save_checkpoint(run_id, "adaptive", "admission", adaptive)
-            crawl_status = {"processed": processed, "adaptive": adaptive, "effective_max_pages": limit,
+            self._run_budget.update({
+                "attempted": attempted, "processed": processed,
+                "failed_attempts": max(0, attempted - processed),
+                "request_budget_exhausted": attempted >= max_requests and processed < limit,
+            })
+            crawl_status = {"processed": processed, "adaptive": adaptive,
+                            "budget": dict(self._run_budget),
+                            "effective_max_pages": limit,
                             "page_limit_reached": processed >= limit and status in {"succeeded", "partial_success"},
                             **self.state.stats(run_id)}
             self.state.save_checkpoint(run_id, "crawl", "crawl", crawl_status)
@@ -536,16 +565,35 @@ class _PipelineRun(_PipelineBase):
 
             # === Stage: PDF ===
             # 阶段定义（启用判据、指标、检查点）在 pipeline_ops.pdf_stage；这里只调用。
-            pdf_summary = run_pdf_stage(
-                self.config,
-                self.state,
-                run_id=run_id,
-                run_pdf=run_pdf,
-                status=status,
-                callback=callback,
-                should_stop=should_stop,
-                metrics=self.metrics,
-            )
+            # ISSUE-06：工作台插件未装/未信任/解析失败只隔离 PDF 阶段——
+            # 已抓记录照常导出，终态降 partial_success 并按类别 warning，
+            # 不再整跑硬失败或静默零记录报 succeeded。
+            try:
+                pdf_summary = run_pdf_stage(
+                    self.config,
+                    self.state,
+                    run_id=run_id,
+                    run_pdf=run_pdf,
+                    status=status,
+                    callback=callback,
+                    should_stop=should_stop,
+                    metrics=self.metrics,
+                )
+            except Exception as exc:  # noqa: BLE001 - PDF 阶段隔离边界
+                from ..extraction.pdf_processor import classify_pdf_failure
+
+                category, action = classify_pdf_failure(exc)
+                warning = f"PDF 阶段未交付（{category}）——{exc}；下一步：{action}"
+                self._run_warnings.append(warning)
+                self.state.add_error(run_id, None, "pdf", exc, retryable=False)
+                LOGGER.warning("%s", warning)
+                pdf_summary = {
+                    "enabled": True, "documents": 0, "status": "failed",
+                    "error_category": category, "error": str(exc), "action": action,
+                }
+                self.state.save_checkpoint(run_id, "pdf", "pdf", pdf_summary)
+                if status == "succeeded":
+                    status = "partial_success"
 
             if pdf_summary is not None and self.config.section("processors").get("pdf", {}).get("main_records", "none") != "none":
                 from ..pipeline_ops.pdf_records import projection_issue_message, promote_pdf_records
@@ -556,23 +604,49 @@ class _PipelineRun(_PipelineBase):
                         record = transform_record(transformer, record)
                     return record
 
-                report = promote_pdf_records(
-                    self.config, self.state, run_id, pdf_summary, transform_pdf,
-                    lambda request, records: accept_main_records(
-                        self, run_id, request, records, processor="document-workbench",
-                        deduplicate_by=("pdf_record_key",),
-                        mirror_projected=self.config.section("storage")["records"].get("include_pdf_projections") is True,
-                    ),
-                )
-                pdf_summary["main_records"] = report
-                self.state.save_checkpoint(run_id, "pdf", "pdf", pdf_summary)
-                if report["status"] in {"failed", "partial"}:
-                    pdf_issue = ValueError(projection_issue_message(report))
-                    self.state.add_error(run_id, None, "pdf_records", pdf_issue, retryable=False)
-                    if report["status"] == "failed" and not self.state.stats(run_id).get("records", 0):
-                        raise pdf_issue  # No new main record: preserve previous good exports.
+                try:
+                    report = promote_pdf_records(
+                        self.config, self.state, run_id, pdf_summary, transform_pdf,
+                        lambda request, records: accept_main_records(
+                            self, run_id, request, records, processor="document-workbench",
+                            deduplicate_by=("pdf_record_key",),
+                            mirror_projected=self.config.section("storage")["records"].get("include_pdf_projections") is True,
+                        ),
+                    )
+                except Exception as exc:  # noqa: BLE001 - 投影失败隔离为 partial
+                    from ..extraction.pdf_processor import classify_pdf_failure
+
+                    category, action = classify_pdf_failure(exc)
+                    warning = f"PDF 主记录投影未交付（{category}）——{redact_exception_text(str(exc))}；下一步：{action}"
+                    self._run_warnings.append(warning)
+                    self.state.add_error(run_id, None, "pdf_records", exc, retryable=False)
+                    LOGGER.warning("%s", warning)
+                    report = {"status": "failed", "incomplete_sources": 0,
+                              "error_category": category, "error": redact_exception_text(str(exc))}
+                    pdf_summary["main_records"] = report
+                    self.state.save_checkpoint(run_id, "pdf", "pdf", pdf_summary)
+                else:
+                    pdf_summary["main_records"] = report
+                    self.state.save_checkpoint(run_id, "pdf", "pdf", pdf_summary)
+                    if report["status"] in {"failed", "partial"}:
+                        pdf_issue = ValueError(projection_issue_message(report))
+                        self.state.add_error(run_id, None, "pdf_records", pdf_issue, retryable=False)
+                        if report["status"] == "failed" and not self.state.stats(run_id).get("records", 0):
+                            raise pdf_issue  # No new main record: preserve previous good exports.
                     if status == "succeeded":
                         status = "partial_success"
+                    report = None
+                if report is not None:
+                    pdf_summary["main_records"] = report
+                    self.state.save_checkpoint(run_id, "pdf", "pdf", pdf_summary)
+                    if report["status"] in {"failed", "partial"}:
+                        pdf_issue = ValueError(f"PDF 主记录有 {report['incomplete_sources']} 份来源未完整交付；请查看 PDF 检查点及工作台复核。")
+                        self.state.add_error(run_id, None, "pdf_records", pdf_issue, retryable=False)
+                        self._run_warnings.append(str(pdf_issue))
+                        if report["status"] == "failed" and not self.state.stats(run_id).get("records", 0):
+                            raise pdf_issue  # No new main record: preserve previous good exports.
+                        if status == "succeeded":
+                            status = "partial_success"
 
             # === Stage: Export ===
             tracker.begin_stage("export")
@@ -608,11 +682,11 @@ class _PipelineRun(_PipelineBase):
                 safe_drain()
             finally:
                 # 同上：错误收尾期间若再收到中断，终态仍须落库。
-                tracker.fail(f"pipeline failed: {exc}")
+                tracker.fail(f"pipeline failed: {redact_exception_text(str(exc))}")
                 self.state.add_error(run_id, None, "pipeline", exc, retryable=False)
                 self.diagnostics.failure(run_id, "pipeline", exc)
                 self._emit("on_error", run_id=run_id, stage="pipeline", error=exc, request=None)
-                summary = {"run_id": run_id, "status": status, "processed": processed, "error": str(exc), **self.state.stats(run_id)}
+                summary = {"run_id": run_id, "status": status, "processed": processed, "error": redact_exception_text(str(exc)), **self.state.stats(run_id)}
                 if pdf_summary is not None and "main_records" in pdf_summary:
                     # Persist just the host-generated counts/reason codes, not plugin output or file paths.
                     summary["pdf"] = {"main_records": pdf_summary["main_records"]}
@@ -982,11 +1056,11 @@ class _PipelineRun(_PipelineBase):
             self.egress.disconnect_task()
             self.diagnostics.failure(run_id, "stream", exc)
             self._emit("on_error", run_id=run_id, stage="stream", error=exc, request=None)
-            summary = {"run_id": run_id, "status": status, "processed": completed, "error": str(exc), **self.state.stats(run_id)}
+            summary = {"run_id": run_id, "status": status, "processed": completed, "error": redact_exception_text(str(exc)), **self.state.stats(run_id)}
             if self._failed_delivery is not None and self._failed_delivery[0] == run_id:
                 summary["export"] = self._failed_delivery[1]
             self._write_pipeline_summary(summary)
             self.state.finish_run(run_id, status, summary)
             if tracker is not None:
-                tracker.fail(str(exc))
+                tracker.fail(redact_exception_text(str(exc)))
             raise

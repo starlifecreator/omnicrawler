@@ -132,13 +132,24 @@ class AppConfig:
         （审查报告 B5：内置公钥默认不接线，开箱即用市场插件必然拒载）。
         内置文件不存在（如 pip 安装形态）时回退空串——加载门显式告警而非
         静默接受（S51）。
+
+        ISSUE-06 全路径一致：项目根下没有 ``configs/`` 时（任务配置在
+        任意目录的常态）必须回退到**应用目录**的内置信任根，与
+        document_facade 的判定用同一把钥匙；此前只查项目根，导致同一
+        维护者签名插件在 default 路径可载、config 路径被判创作者未信任。
+        与 ``update_trust_public_key`` 同一多路径探测顺序。
         """
         plugins = self.section("plugins")
         value = plugins.get("trust_public_key", "") if isinstance(plugins, dict) else ""
         if value:
             return str(value)
-        bundled = self.root / "configs" / "plugin_trust.pub.pem"
-        return str(bundled) if bundled.is_file() else ""
+        from .runtime_paths import application_dir
+
+        for base in (self.root, application_dir()):
+            bundled = base / "configs" / "plugin_trust.pub.pem"
+            if bundled.is_file():
+                return str(bundled)
+        return ""
 
     @property
     def plugin_catalog_url(self) -> str:

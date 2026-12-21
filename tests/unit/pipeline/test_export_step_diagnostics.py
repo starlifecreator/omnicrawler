@@ -61,13 +61,16 @@ def test_failed_delivery_preserves_failure_class_without_sensitive_message(tmp_p
 
         # JSONL is written to a staged file before replacing its final path.
         monkeypatch.setattr(Path, "replace", fail_publish)
-        with pytest.raises(OSError) as raised:
-            export_all(config, store, run)
-        assert raised.value is failure
+        # ISSUE-04 format isolation: jsonl publish failure no longer kills the
+        # whole export; csv still delivers and the failure is explicit.
+        summary = export_all(config, store, run)
         step = store.checkpoint(run, "export", "step:delivery")
-    assert step is not None and step["status"] == "failed"
-    assert step["payload"]["error_type"] == "OSError"
-    assert "secret" not in str(step)
+    assert "jsonl" in summary["format_failures"]
+    assert summary["partial_delivery"] is True
+    assert Path(summary["files"]["csv"]).is_file()
+    assert Path(summary["files"]["summary"]).is_file()
+    assert "secret" not in str(summary["format_failures"])
+    assert step is not None and step["status"] == "succeeded"
     assert target.read_bytes() == previous
     staged, = staged_paths
     assert staged != target and not staged.exists()

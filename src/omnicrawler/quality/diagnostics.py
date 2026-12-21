@@ -39,6 +39,14 @@ class ErrorCategory(Enum):
     ENVIRONMENT = "environment"             # Python/依赖
     MISSING_OPTIONAL = "missing_optional"
     CAPTCHA = "captcha"                     # 验证码
+    # ISSUE-16.4：以下类别此前全部落进 UNKNOWN → 建议一律「跑 doctor」，
+    # 与根因无关（导出坏数据建议查环境、插件验签建议查代理）。
+    PLUGIN_TRUST = "plugin_trust"           # 插件签名/信任列表
+    PLUGIN_MISSING = "plugin_missing"       # 所需插件未安装/未启用
+    EXPORT = "export"                       # 导出阶段失败
+    POLICY_BLOCKED = "policy_blocked"       # 安全策略/robots/私网拦截
+    CONFIG = "config"                       # 配置解析/校验
+    TEMPLATE = "template"                   # 模板失效/校验
     UNKNOWN = "unknown"
 
 
@@ -46,6 +54,49 @@ class ErrorCategory(Enum):
 
 _DIAGNOSE_RULES: list[tuple[str, ErrorCategory, str, str, str, str]] = [
     # (正则, 分类, 用户解释, 可能原因, 建议动作, 数据影响)
+    # ★ ISSUE-16.4：特异类别必须排在通用网络规则之前 —— 插件验签错误文本里
+    #   常混有「代理/网络」字样，先匹配通用规则就会给出查代理的错误建议。
+    (r"签名.*(信任|未信任|无效|拒绝)|未在信任列表|验签|signature.*(trust|invalid|rejected)|untrusted.*plugin",
+     ErrorCategory.PLUGIN_TRUST,
+     "插件签名未获信任，已拒绝加载",
+     "插件创作者签名不在信任列表，或签名校验未通过；与网络/代理无关",
+     "在插件管理中核对该插件的创作者指纹并加入信任列表，或改用已信任的签名版本；"
+     "可用 omnicrawler plugins audit 查看验签明细",
+     "该插件未加载，其余已采集数据不受影响"),
+    (r"插件.*(未安装|未启用|不存在)|未安装.*插件|plugin.*not (installed|enabled)|文档工作台.*未安装",
+     ErrorCategory.PLUGIN_MISSING,
+     "所需插件未安装或未启用",
+     "当前任务需要的能力由插件提供，但该插件不在已安装/已启用集合中",
+     "在「OmniCrawler 市场」安装所需插件并在本项目启用后重试；"
+     "PDF 类任务需安装文档处理插件并确认其在信任列表中",
+     "相关页面未交付，已采集数据不受影响"),
+    (r"IllegalCharacterError|导出.*(失败|错误)|export.*(fail|error)|openpyxl.*(error|fail)|xlsx.*(失败|错误)",
+     ErrorCategory.EXPORT,
+     "导出阶段失败",
+     "记录已抓取，但写出文件时失败（非法字符、格式依赖或输出目录问题）",
+     "查看 summary 中各格式的失败原因；坏数据应被清洗/隔离后部分交付，"
+     "不要整轮重抓；确认输出目录可写、所选格式依赖已安装",
+     "已抓记录仍在状态库中，可修复导出后重新导出"),
+    (r"PolicyBlocked|安全策略.*(阻止|拦截|拒绝)|私有地址|private.*address.*block|robots.*(拒绝|禁止|disallow)",
+     ErrorCategory.POLICY_BLOCKED,
+     "目标被安全策略或 robots 规则阻止",
+     "地址超出采集范围、属私有网段，或站点 robots 明确禁止；原样重试不会变",
+     "核对种子地址与采集范围授权；确属自有/已授权目标时在配置中显式放行对应范围，"
+     "可用 omnicrawler security-report 查看拦截明细",
+     "被拦截地址未抓取，其余数据不受影响"),
+    (r"模板.*(失效|校验失败|不匹配)|TemplateValidation|template.*(invalid|stale)",
+     ErrorCategory.TEMPLATE,
+     "模板已失效或校验未通过",
+     "页面结构变化使模板选择器不再匹配，或模板占位符未正确填充",
+     "重新运行可视化选字段更新模板，或先用通用自动提取回退；"
+     "可用 omnicrawler templates validate 批量检查",
+     "受影响字段可能为空，已采集数据不受影响"),
+    (r"ConfigParse|配置.*(解析失败|语法错误|校验失败)|YAML.*(error|错误)|validate.*失败",
+     ErrorCategory.CONFIG,
+     "配置文件不合法",
+     "YAML 语法、字段名拼写或字段取值不满足校验规则",
+     "运行 omnicrawler validate 定位具体字段，修正后重试；原样重试不会成功",
+     "任务未启动，无数据受影响"),
     (r"403\b|Forbidden|Access Denied(?!.*captcha)", ErrorCategory.ACCESS_POLICY,
      "网站拒绝了访问请求（403 Forbidden）",
      "可能需要登录、IP 被封锁、或 User-Agent 被识别为爬虫",
@@ -71,6 +122,11 @@ _DIAGNOSE_RULES: list[tuple[str, ErrorCategory, str, str, str, str]] = [
      "网络不稳定、DNS 问题、或目标服务器不响应",
      "检查网络连接；增加 timeout_seconds；确认 URL 可访问",
      "当前请求失败，可重试"),
+    (r"凭据不能发送到|credential_scope|URL 内嵌凭据|userinfo", ErrorCategory.ACCESS_POLICY,
+     "URL 内嵌凭据被凭据作用域策略拦截",
+     "种子/跳转目标带 userinfo 凭据，但目标域名不在 credential_domains 批准范围内",
+     "把目标域名加入 egress.credential_domains，或改用 secret:// 凭据配置，不要把口令写进 URL",
+     "当前请求未发出，凭据没有外发"),
     (r"DNS|Name or service not known|getaddrinfo|nodename nor servname", ErrorCategory.NETWORK_PERMANENT,
      "域名解析失败",
      "域名拼写错误或 DNS 服务不可用",
@@ -119,6 +175,93 @@ _DIAGNOSE_RULES: list[tuple[str, ErrorCategory, str, str, str, str]] = [
 ]
 
 
+#: error_type（异常类名）→ 分类诊断。分类驱动优先于消息关键词：
+#: 同一件事只在一处定义，error_center 传 error_type 即生效。
+_CATEGORY_BY_ERROR_TYPE: dict[str, tuple[ErrorCategory, str, str, str, str]] = {
+    "ExportError": (
+        ErrorCategory.EXPORT, "导出阶段失败",
+        "记录已抓取，但写出文件时失败（非法字符、格式依赖或输出目录问题）",
+        "查看 summary 中各格式的失败原因；坏数据应被清洗/隔离后部分交付，"
+        "不要整轮重抓；确认输出目录可写、所选格式依赖已安装",
+        "已抓记录仍在状态库中，可修复导出后重新导出",
+    ),
+    "PolicyBlockedError": (
+        ErrorCategory.POLICY_BLOCKED, "目标被安全策略阻止",
+        "地址超出采集范围、属私有网段，或凭据作用域不允许；原样重试不会变",
+        "核对种子地址、采集范围与凭据域名授权；"
+        "可用 omnicrawler security-report 查看拦截明细",
+        "被拦截地址未抓取，其余数据不受影响",
+    ),
+    "CredentialScopeError": (
+        ErrorCategory.POLICY_BLOCKED, "凭据作用域阻止了请求",
+        "凭据只能发送到任务明确批准的域名和用途",
+        "核对 egress.credential_domains 与目标域名是否一致，不要把凭据发往未批准域名",
+        "被拦截地址未抓取，其余数据不受影响",
+    ),
+    "EgressDisabledError": (
+        ErrorCategory.POLICY_BLOCKED, "网络出口已关闭",
+        "任务停止或紧急断网开关关闭了出网",
+        "确认安全后恢复任务再重试",
+        "未产生新的网络请求",
+    ),
+    "EgressBudgetExceededError": (
+        ErrorCategory.RATE_LIMITED, "网络预算已用尽",
+        "请求/流量/并发/时长/费用预算达到上限",
+        "调整预算或缩小采集范围后重跑，原样重试不会变",
+        "已采集数据完好",
+    ),
+    "TemplateValidationError": (
+        ErrorCategory.TEMPLATE, "模板校验未通过",
+        "模板占位符未正确填充，或页面结构变化使选择器不再匹配",
+        "重新运行可视化选字段更新模板；可用 omnicrawler templates validate 批量检查",
+        "受影响字段可能为空",
+    ),
+    "ConfigParseError": (
+        ErrorCategory.CONFIG, "配置文件不合法",
+        "YAML 语法、字段名拼写或字段取值不满足校验规则",
+        "运行 omnicrawler validate 定位具体字段，修正后重试",
+        "任务未启动，无数据受影响",
+    ),
+    "SelectorSyntaxError": (
+        ErrorCategory.SELECTOR_SYNTAX, "选择器语法错误",
+        "CSS/XPath/JSONPath 选择器包含非法语法",
+        "在浏览器开发者工具中验证选择器，或改用系统推荐的选择器",
+        "字段提取失败，该字段将为空",
+    ),
+    "LoginFailedError": (
+        ErrorCategory.ACCESS_POLICY, "登录被目标拒绝",
+        "登录凭据失效或登录请求形态不正确",
+        "检查 source.login 的 url/method/fields 与凭据是否仍然有效",
+        "需登录页面未交付",
+    ),
+    "SessionExpiredError": (
+        ErrorCategory.ACCESS_POLICY, "登录会话已过期",
+        "目标响应命中认证失败条件",
+        "重新登录后仅恢复本会话的认证失败请求",
+        "认证失败请求未交付",
+    ),
+    "BrowserEngineError": (
+        ErrorCategory.ENVIRONMENT, "浏览器引擎不可用",
+        "Playwright 浏览器未安装或 Chromium 路径不正确",
+        "运行 python -m playwright install chromium，或检查 Chromium 路径",
+        "浏览器模式不可用",
+    ),
+    "ExtractionError": (
+        ErrorCategory.TEMPLATE_EXTRACTION, "提取阶段失败",
+        "处理器/字段规则/质量评估在提取时失败",
+        "检查 extract.fields 选择器与正则，或运行 omnicrawler sample 试跑验证",
+        "受影响页面记录可能缺失",
+    ),
+    "PermissionError": (
+        ErrorCategory.PLUGIN_TRUST, "插件签名未获信任，已拒绝加载",
+        "插件创作者签名不在信任列表，或签名校验未通过；与网络/代理无关",
+        "在插件管理中核对创作者指纹并加入信任列表，或改用已信任的签名版本；"
+        "可用 omnicrawler plugins audit 查看验签明细",
+        "该插件未加载，其余已采集数据不受影响",
+    ),
+}
+
+
 def diagnose(error_text: str, context: dict[str, Any] | None = None) -> DiagnoseReport:
     """统一诊断入口 — 根据错误文本返回结构化诊断报告。
 
@@ -130,12 +273,35 @@ def diagnose(error_text: str, context: dict[str, Any] | None = None) -> Diagnose
         DiagnoseReport 包含分类、用户友好解释、修复建议、自动修复动作。
     """
     ctx = context or {}
+    # ISSUE-16.4：有结构化 error_type 时由分类驱动，不被消息里的
+    # 无关关键词（代理/超时/doctor）带偏；关键词规则只作无类型时兜底。
+    typed = _CATEGORY_BY_ERROR_TYPE.get(str(ctx.get("error_type") or ""))
     # ★★ 2026-12-03（实测）：此前 `error_snippet` 与 `user_facing` 的「原始信息」都直接拿
     #   `error_text` —— 而那一字段来自 `errors.message`，异常文本里带 URL 是常态。
     #   实测：`diagnose_from_state()` 返回的报告里 `?sig=` / `?session_id=` **原样**。
     #   同一个模块的 `build_error_center()` 已经过 `redact_diagnostic_text`，
     #   **而这条路径漏了** —— 两条路径应该同一个安全级别。
     error_text = redact_diagnostic_text(str(error_text))
+
+    if typed is not None:
+        category, user_explanation, cause, action, data_impact = typed
+        # PermissionError 是多义类型（插件信任/策略/文件权限）：仅当消息
+        # 明确指向插件信任时才归 PLUGIN_TRUST，其余走关键词规则判定。
+        if category is not ErrorCategory.PLUGIN_TRUST or re.search(
+            r"插件|签名|信任|plugin|signature", error_text, re.IGNORECASE
+        ):
+            return DiagnoseReport(
+                category=category,
+                error_snippet=error_text[:500],
+                user_facing=f"**{user_explanation}**\n\n🔍 原因: {cause}\n\n💡 建议: {action}\n\n📊 数据: {data_impact}",
+                cause=cause,
+                action=action,
+                data_impact=data_impact,
+                retryable=category in (ErrorCategory.RATE_LIMITED, ErrorCategory.NETWORK_TRANSIENT),
+                auto_fix=_build_auto_fix(category, ctx),
+                help_id=_help_id_for(category),
+                context=ctx,
+            )
 
     for pattern, category, user_explanation, cause, action, data_impact in _DIAGNOSE_RULES:
         if re.search(pattern, error_text, re.IGNORECASE):
@@ -199,6 +365,12 @@ def _help_id_for(category: ErrorCategory) -> str:
         # "browser.stealth" 在 HELP_ENTRIES 里从未登记过，是悬空 id。
         ErrorCategory.CAPTCHA: "robots",
         ErrorCategory.ENVIRONMENT: "installation",
+        ErrorCategory.PLUGIN_TRUST: "security.access",
+        ErrorCategory.PLUGIN_MISSING: "installation",
+        ErrorCategory.EXPORT: "doctor.tryrun",
+        ErrorCategory.POLICY_BLOCKED: "security.access",
+        ErrorCategory.CONFIG: "doctor.tryrun",
+        ErrorCategory.TEMPLATE: "fields.definition",
     }
     return _map.get(category, "doctor.tryrun")
 
@@ -353,7 +525,11 @@ def _redact_query_values(text: str) -> str:
 
 
 def _redact_text(value: str, maximum: int = _MAX_TEXT_LENGTH) -> str:
-    result = value
+    # ★ 先过统一脱敏层：裸 user:pass@host（异常文本真实形态）只有它认得；
+    #   本模块的正则表作为第二层保留（Bearer/查询参数等同口径复核）。
+    from ..security.redaction import redact_exception_text
+
+    result = redact_exception_text(value)
     for pattern in _SENSITIVE_TEXT:
         if pattern is _SENSITIVE_QUERY_TEXT_RE:
             result = _redact_query_values(result)

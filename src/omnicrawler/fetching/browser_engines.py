@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+import html as _html
+import re
 import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -45,7 +47,13 @@ class BrowserAction:
             value=str(raw["value"]) if "value" in raw else None,
             key=raw.get("key"),
             optional=bool(raw.get("optional", False)),
-            if_present=bool(raw.get("if_present", False)),
+            # ISSUE-13：存在性条件跳过。if_present 为既有键，skip_if_absent /
+            # condition: if_present 为可发现性别名，三者等价。
+            if_present=bool(
+                raw.get("if_present", False)
+                or raw.get("skip_if_absent", False)
+                or str(raw.get("condition", "")).strip().casefold() in {"if_present", "exists", "present"}
+            ),
             timeout_ms=int(raw.get("timeout_ms", 10_000)),
             times=max(1, int(raw.get("times", 1))),
             pause_ms=max(0, int(raw.get("pause_ms", 750))),
@@ -353,7 +361,14 @@ def run_actions(actions: list[dict], engine: BrowserEngine, *, trace: list[dict[
             else:
                 trace[-1]["omitted"] += 1
         try:
-            if action.if_present and engine.locate(action) is None:
+            # ISSUE-13：if_present / optional 的元素型动作先做存在性探测，
+            # 元素不在本页（如同一组动作套到 frame 页）立即跳过，
+            # 不空等 timeout_ms，也不把整格拖成 partial。
+            if action.name in {
+                "wait_for", "click", "fill", "press", "select_option", "check",
+            } and (action.if_present or (
+                action.optional and (action.selector or action.selectors or action.role)
+            )) and engine.locate(action) is None:
                 row["status"] = "skipped_absent"
                 continue
             _dispatch_action(action, engine)
@@ -365,3 +380,35 @@ def run_actions(actions: list[dict], engine: BrowserEngine, *, trace: list[dict[
             raise RuntimeError(f"浏览器动作第 {index} 步失败 ({action.name}): {exc}") from exc
         finally:
             row.update(finished_at=datetime.now(UTC).isoformat(), duration_seconds=max(0.0, time.monotonic() - started))
+
+
+_BODY_RE = re.compile(r"<body\b[^>]*>(.*)</body\s*>", re.IGNORECASE | re.DOTALL)
+
+
+def merge_iframe_documents(main_html: str, frames: list[tuple[str, str]]) -> str:
+    """ISSUE-13：把子框架文档正文并入主文档，供提取层一并提取。
+
+    ``page.content()`` 只含主框架，iframe 内容此前整段丢失。每个子框架
+    以 ``<section data-omnicrawler-iframe-src=...>`` 包裹其 ``<body>``
+    内容插入主文档 ``</body>`` 前；空框架/与主文档相同者跳过，避免重复。
+    跨源框架由浏览器引擎读取（Playwright ``frame.content()``），本函数
+    只做纯文本合并，可独立单测。
+    """
+    sections: list[str] = []
+    for url, document in frames:
+        if not document or document == main_html:
+            continue
+        match = _BODY_RE.search(document)
+        body = match.group(1) if match else document
+        if not re.sub(r"<[^>]+>", "", body).strip():
+            continue
+        sections.append(
+            f'<section data-omnicrawler-iframe-src="{_html.escape(url, quote=True)}">'
+            f"{body}</section>"
+        )
+    if not sections:
+        return main_html
+    joined = "".join(sections)
+    if "</body>" in main_html:
+        return main_html.replace("</body>", joined + "</body>", 1)
+    return main_html + joined

@@ -18,8 +18,61 @@ from typing import Any
 from ..core.errors import SessionExpiredError
 from ..core.models import CrawlRequest
 from ..core.utils import canonicalize_url, json_text, redact_headers, utcnow
+from ..security.redaction import (
+    redact_deep,
+    redact_exception_text,
+    redact_url_for_storage,
+    url_has_credentials,
+)
 
 LOGGER = logging.getLogger(__name__)
+
+#: frontier 行 meta 里指向凭据库的引用键。值只是凭据名，不是凭据本身；
+#: 认领时解析后立即从请求 meta 移除，防止子请求继承引用。
+_URL_SECRET_REF = "_url_secret_ref"
+
+
+def _seal_url_credentials(fingerprint: str, url: str, meta: dict[str, Any]) -> dict[str, Any]:
+    """带凭据的原始 URL 密封进凭据库，meta 只留引用名。
+
+    ★ 状态库只存脱敏 URL（ISSUE-03）：原始种子 URL 整体持久化会让
+    query/token/userinfo 明文随状态库备份/迁移扩散。续跑靠凭据库
+    引用恢复原始 URL；凭据库不可用时 fail-closed 拒绝入队并给出
+    准确原因，绝不回退明文落盘。
+    """
+    cleaned = redact_deep({k: v for k, v in meta.items() if k != _URL_SECRET_REF})
+    if not url_has_credentials(url):
+        return cleaned
+    from ..core.credentials import seal_secret
+
+    name = f"frontier-url-{fingerprint}"
+    try:
+        seal_secret(name, url)
+    except Exception as exc:
+        raise ValueError(
+            "URL 含内嵌凭据或敏感参数，但凭据库不可用，已拒绝明文写入状态库；"
+            "请安装 security extra 并配置系统凭据库/主口令，或改用 secret:// 凭据配置"
+        ) from exc
+    cleaned[_URL_SECRET_REF] = name
+    return cleaned
+
+
+def _restore_url_credentials(stored_url: str, meta: dict[str, Any]) -> str:
+    """认领时按引用恢复原始 URL；引用失效则回落脱敏 URL 并告警（不泄漏）。"""
+    name = meta.pop(_URL_SECRET_REF, None)
+    if not name:
+        return stored_url
+    from ..core.credentials import get_secret
+
+    try:
+        return get_secret(str(name))
+    except Exception as exc:  # noqa: BLE001 - 凭据失效不应让认领整体崩溃
+        LOGGER.warning(
+            "frontier URL 凭据引用 %s 无法解析（%s），按脱敏 URL 继续；"
+            "该请求可能因缺凭据失败，请重新入队种子或恢复凭据库",
+            name, type(exc).__name__,
+        )
+        return stored_url
 
 
 @dataclass
@@ -121,10 +174,13 @@ class QueueMixin:
 
     def enqueue(self, request: CrawlRequest, *, force: bool = False) -> bool:
         now = utcnow()
+        stored_meta = _seal_url_credentials(request.fingerprint, request.url, request.meta)
         values = (
-            request.fingerprint, request.url, request.method.upper(), json_text(redact_headers(request.headers)),
+            request.fingerprint, redact_url_for_storage(request.url), request.method.upper(),
+            json_text(redact_headers(request.headers)),
             request.body, request.kind, int(request.render), request.priority, request.depth,
-            request.parent_url, json_text(request.meta), now, now,
+            redact_url_for_storage(request.parent_url) if request.parent_url else None,
+            json_text(stored_meta), now, now,
         )
         with self._lock, self.conn:
             cursor = self.conn.execute(
@@ -188,11 +244,13 @@ class QueueMixin:
             meta=alias_meta,
         )
         now = utcnow()
+        alias_meta = _seal_url_credentials(alias.fingerprint, alias.url, alias.meta)
         values = (
-            alias.fingerprint, alias.url, alias.method.upper(),
+            alias.fingerprint, redact_url_for_storage(alias.url), alias.method.upper(),
             json_text(redact_headers(alias.headers)), alias.body, alias.kind,
-            int(alias.render), alias.priority, alias.depth, alias.parent_url,
-            json_text(alias.meta), "done", now, now,
+            int(alias.render), alias.priority, alias.depth,
+            redact_url_for_storage(alias.parent_url) if alias.parent_url else None,
+            json_text(alias_meta), "done", now, now,
         )
         with self._lock, self.conn:
             cursor = self.conn.execute(
@@ -305,11 +363,13 @@ class QueueMixin:
 
     @staticmethod
     def _row_to_request(row: sqlite3.Row) -> CrawlRequest:
+        meta = json.loads(row["meta_json"])
         return CrawlRequest(
-            url=row["url"], method=row["method"], headers=json.loads(row["headers_json"]),
+            url=_restore_url_credentials(row["url"], meta),
+            method=row["method"], headers=json.loads(row["headers_json"]),
             body=row["body"], kind=row["kind"], render=bool(row["render"]),
             priority=float(row["priority"]), depth=int(row["depth"]),
-            parent_url=row["parent_url"], meta=json.loads(row["meta_json"]),
+            parent_url=row["parent_url"], meta=meta,
         )
 
     def mark_done(self, fingerprint: str, *, status: str = "done", error: str | None = None) -> int:
@@ -320,7 +380,7 @@ class QueueMixin:
         with self._lock, self.conn:
             cursor = self.conn.execute(
                 "UPDATE frontier SET status=?, last_error=?, updated_at=? WHERE fingerprint=?",
-                (status, error, utcnow(), fingerprint),
+                (status, redact_exception_text(error) if error else error, utcnow(), fingerprint),
             )
             affected = cursor.rowcount
         if affected != 1:
@@ -353,12 +413,13 @@ class QueueMixin:
                 meta["_auth_failure"] = {"code": exc.code, "scope": exc.scope}
             cursor = self.conn.execute(
                 "UPDATE frontier SET status=?, attempts=attempts+1, last_error=?, meta_json=?, updated_at=? WHERE fingerprint=?",
-                ("pending" if retry else "failed", str(exc)[:4000], json_text(meta), utcnow(), request.fingerprint),
+                ("pending" if retry else "failed", redact_exception_text(str(exc))[:4000], json_text(redact_deep(meta)), utcnow(), request.fingerprint),
             )
             affected = cursor.rowcount
         if affected != 1:
             LOGGER.warning(
-                "失败未落库：frontier 没有指纹为 %s 的行（%s）", request.fingerprint, exc
+                "失败未落库：frontier 没有指纹为 %s 的行（%s）",
+                request.fingerprint, redact_exception_text(str(exc)),
             )
         return affected
 

@@ -15,6 +15,7 @@ import yaml
 
 from ..core.archive_security import ZipReadLimits, read_zip_member, validate_zip_archive
 from ..core.utils import atomic_write, validate_user_agent_honesty
+from ..security.redaction import redact_url_for_storage
 from .parameters import template_placeholders, validate_parameters
 
 
@@ -46,7 +47,7 @@ class StructureSnapshot:
         return cls(
             template_id=template_id,
             captured_at=datetime.now(UTC).isoformat(),
-            source_url=source_url,
+            source_url=redact_url_for_storage(source_url),
             content_sha256=hashlib.sha256(html.encode("utf-8")).hexdigest(),
             features=tuple(sorted(_html_features(html))),
             field_success=field_success or {},

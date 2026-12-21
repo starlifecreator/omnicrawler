@@ -92,7 +92,9 @@ def test_bounded_real_pipeline_focus_vs_starvation(tmp_path, site):
     bfs, ordinary = crawl(tmp_path / "bfs", site, {})
     focus = {"strategy": "priority", "focus_keywords": ["/detail/"]}
     biased, details = crawl(tmp_path / "focus", site, focus)
-    assert bfs == ["/list/1", *(f"/menu/{i}" for i in range(5))] and not ordinary
+    # ISSUE-10：默认分页优先——BFS 也先命中 rel=next 的 /list/2，
+    # 不再被导航链接饿死；显式 focus（≥1 分）仍排在分页（0.5 分）之前。
+    assert bfs == ["/list/1", "/list/2", *(f"/menu/{i}" for i in range(4))] and not ordinary
     assert biased == ["/list/1", *(f"/detail/1{i}" for i in range(5))] and details == biased[1:]
     fair, kept = crawl(tmp_path / "fair", site, {**focus, "priority_pagination": {"after": 2}})
     assert fair == ["/list/1", "/detail/10", "/detail/11", "/list/2", "/detail/12", "/detail/13"]

@@ -17,6 +17,7 @@ from ..core.utils import human_bytes
 from ..runtime.resource_profiles import effective_browser_pool
 from ..security.egress import EgressBroker
 from ..security.policy import HostRateLimiter, NetworkTargetPolicy
+from ..security.redaction import redact_exception_text, strip_url_userinfo
 from .browser_data import collect_virtual_items, wait_for_data
 from .browser_engines import (
     BrowserAction as BrowserAction,
@@ -124,12 +125,15 @@ class BrowserFetcher:
                         result.meta["renderer_fallback"] = {"requested": "selenium", "effective": "playwright", "reason": type(exc).__name__}
                 else:
                     raise ValueError("browser.engine只能是playwright或selenium")
+            # 浏览器原生处理 userinfo 认证；回来的 final_url 仍须剥离凭据，
+            # 不得带进记录/状态/日志面。
+            result = result.with_final_url(strip_url_userinfo(result.final_url)[0])
             self.egress.record_success(result.final_url)
             return result
         except PermissionError:
             raise
         except Exception as exc:
-            self.egress.record_failure(request.url, error=str(exc))
+            self.egress.record_failure(request.url, error=redact_exception_text(str(exc)))
             raise
 
     def _playwright(self, request: CrawlRequest) -> FetchResult:
@@ -295,8 +299,13 @@ class BrowserFetcher:
                 context = driver.current_window_handle
                 driver.browsing_context.navigate(context=context, url=request.url, wait="complete")
                 adapter = SeleniumBiDiAdapter(driver, context)
-                run_actions(self.config.section("browser").get("actions", []), adapter,
-                            trace=request.meta.get("_browser_action_trace"))
+                configured_actions = self.config.section("browser").get("actions", [])
+                default_actions = request.meta.get("_default_browser_actions")
+                run_actions(
+                    configured_actions if configured_actions else (
+                        default_actions if isinstance(default_actions, list) else []
+                    ),
+                    adapter, trace=request.meta.get("_browser_action_trace"))
                 def read(expression: str) -> Any:
                     return json.loads(adapter._read_string("JSON.stringify(" + expression + ")"))
                 browser_config = self.config.section("browser")

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from ..core.extraction_diagnostic import NO_MATCH_REASONS
 from ..core.models import CrawlRequest
 from ..core.utils import json_text, utcnow
+from ..security.redaction import redact_deep, redact_exception_text, redact_url_for_storage
 
 if TYPE_CHECKING:
     import sqlite3
@@ -185,8 +186,8 @@ class QualityMixin:
                 (
                     record_id,
                     field_name,
-                    json_text(old_value),
-                    json_text(new_value),
+                    json_text(redact_deep(old_value)),
+                    json_text(redact_deep(new_value)),
                     actor,
                     reason,
                     edit["created_at"],
@@ -198,8 +199,10 @@ class QualityMixin:
             self.conn.execute(
                 "INSERT INTO errors(run_id, request_fingerprint, url, stage, error_type, message, retryable, created_at) VALUES(?,?,?,?,?,?,?,?)",
                 (
-                    run_id, request.fingerprint if request else None, request.url if request else None,
-                    stage, type(exc).__name__, str(exc)[:4000], int(retryable), utcnow(),
+                    run_id, request.fingerprint if request else None,
+                    redact_url_for_storage(request.url) if request else None,
+                    stage, type(exc).__name__, redact_exception_text(str(exc))[:4000],
+                    int(retryable), utcnow(),
                 ),
             )
 

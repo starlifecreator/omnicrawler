@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from ..security.redaction import redact_log_text, redact_url
+from ..security.redaction import redact_exception_text, redact_log_text, redact_url
 
 _KNOWN_LEVELS = {
     "DEBUG": logging.DEBUG,
@@ -45,7 +45,7 @@ class JsonFormatter(logging.Formatter):
                 #   同一份 JSON 里两个字段脱敏强度不一样，那是难查的漏洞。
                 value[key] = self._redact(str(getattr(record, key)))
         if record.exc_info:
-            value["exception"] = self.formatException(record.exc_info)
+            value["exception"] = redact_exception_text(self.formatException(record.exc_info))
         return json.dumps(value, ensure_ascii=False, default=str)
 
 
@@ -61,6 +61,11 @@ class _RedactingFormatter(logging.Formatter):
     注意：父类 format() 会无条件用 getMessage() 覆写 record.message，
     因此必须把脱敏结果写入 record.msg 并清空 args，而非预写 message。
     """
+
+    def formatException(self, ei) -> str:  # noqa: N802 - logging API 命名
+        # traceback 里的异常消息是凭据旁路（裸 user:pass@host），必须脱敏；
+        # 不受 redact_query 开关影响 —— 关的是查询参数展示，不是凭据保护。
+        return redact_exception_text(super().formatException(ei))
 
     def format(self, record: logging.LogRecord) -> str:
         record.msg = (redact_log_text if self._redact_query else redact_url)(record.getMessage())

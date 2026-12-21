@@ -5,6 +5,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from ..core.utils import json_text, utcnow
+from ..security.redaction import redact_deep
 
 
 def run_end_coverage(summary: dict[str, Any], run_id: str) -> dict[str, Any]:
@@ -41,7 +42,7 @@ class DiscoveryMixin:
                 "INSERT INTO stage_checkpoints(run_id, stage, idempotency_key, status, payload_json, updated_at) "
                 "VALUES(?, 'discovery_edge', ?, ?, ?, ?) ON CONFLICT(run_id, stage, idempotency_key) "
                 "DO UPDATE SET status=excluded.status, payload_json=excluded.payload_json, updated_at=excluded.updated_at",
-                [(run_id, parent + ':' + edge['fingerprint'], edge['decision'], json_text(edge), now) for edge in edges],
+                [(run_id, parent + ':' + edge['fingerprint'], edge['decision'], json_text(redact_deep(edge)), now) for edge in edges],
             )
 
             self.conn.execute(

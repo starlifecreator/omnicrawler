@@ -232,16 +232,25 @@ def document_capability() -> dict[str, Any]:
        "文件在、但导入失败"误报成可用。
     """
     if _plugin_installed():
-        return {"available": True, "reason": "", "missing": [], "plugin_installed": True}
+        return {
+            "available": True, "reason": "", "missing": [],
+            "plugin_installed": True, "category": "ready",
+            "action": "", "builtin_pdf_text": True,
+        }
     return {
         "available": False,
         "reason": (
             "文档工作台插件未安装。该功能已改为可选插件——"
-            "请在「OmniCrawler 市场」中安装 document-workbench，或使用文字版流程"
-            "（爬虫与 AI 主流程不受影响）。"
+            "请在「OmniCrawler 市场」中安装 document-workbench，"
+            "或运行 omnicrawler plugins ensure-pdf --config <任务配置> 一键补齐"
+            "（装插件 + 启用 + 验信任）；PDF 文字层提取由宿主内置，"
+            "爬虫主流程不受影响。"
         ),
         "missing": [_PLUGIN_ID],
         "plugin_installed": False,
+        "category": "pdf_plugin_not_installed",
+        "action": "omnicrawler plugins ensure-pdf --config <任务配置>",
+        "builtin_pdf_text": True,
     }
 
 
@@ -256,8 +265,9 @@ def require_document(operation: str = "") -> Any:
         raise RuntimeError(
             "文档工作台插件未安装，无法执行该操作"
             + suffix
-            + "。\n请在「OmniCrawler 市场」中安装 document-workbench；"
-            "爬虫与 AI 主流程不受影响。"
+            + "。\n请在「OmniCrawler 市场」中安装 document-workbench，"
+            "或运行 omnicrawler plugins ensure-pdf --config <任务配置> 一键补齐；"
+            "PDF 文字层提取由宿主内置，爬虫主流程不受影响。"
         )
     return _plugin_handle()
 
@@ -290,25 +300,34 @@ def _verify_plugin_signature_gate(entry: Any) -> bytes:
 
     trust_model = importlib.import_module("omnicrawler.plugins.trust")
 
-    if os.environ.get("OMNICRAWL_PLUGIN_SIGNATURE_POLICY", "").strip().lower() == "developer":
+    active = _ACTIVE_PROJECT.get()
+    policy = ""
+    if active is not None:
+        policy = str(active.section("plugins").get("signature_policy", "")).strip().lower()
+    if policy == "developer" or os.environ.get(
+        "OMNICRAWL_PLUGIN_SIGNATURE_POLICY", ""
+    ).strip().lower() == "developer":
         return entry.read_bytes()
 
-    from ..core.runtime_paths import application_dir
-
     directory = entry.parent
-    # The dedicated PDF command has no AppConfig. Only use the public key shipped
-    # alongside the application, never one from the PDF project or plugin directory.
-    key_path = application_dir() / "configs" / "plugin_trust.pub.pem"
-    trust_source = str(key_path) if key_path.is_file() else ""
+    # ISSUE-06 全路径一致：与 plugin_loader 共用同一信任根解析
+    # （显式配置 > 项目根内置 > 应用目录内置，另含 trust_roots 并集）。
+    # 此前 facade 只认应用目录、loader 只认项目根，同一维护者签名插件
+    # 在 default 路径可载、config 路径被判创作者未信任。
+    signature = importlib.import_module("omnicrawler.plugins.plugin_signature")
+    trust_source, extra_trust_sources = signature.resolve_plugin_trust_sources(active)
 
     try:
         decision = trust_model.verify_plugin_trust(
-            directory, trust_source, trust_model.TrustedUserList()
+            directory, trust_source, trust_model.TrustedUserList(),
+            extra_trust_sources=extra_trust_sources,
         )
         level = decision.level
         maintainer = level == trust_model.TrustLevel.MaintainerSigned
-        installed = (directory / ".omnicrawler-install.json").is_file()
-        if maintainer or (level == trust_model.TrustLevel.CreatorTrusted and not installed):
+        # 与 loader 同判据：维护者签名或创作者已在本地信任列表即接受，
+        # 不因「已安装」标记再收紧（此前 installed 时创作者信任被拒，
+        # 与 loader 结论不一致）。整包校验仍在下方执行。
+        if maintainer or level == trust_model.TrustLevel.CreatorTrusted:
             verified = decision.verified_bytes
             if not isinstance(verified, bytes):
                 raise ValueError("签名验证器未返回已校验的入口字节")
@@ -317,9 +336,11 @@ def _verify_plugin_signature_gate(entry: Any) -> bytes:
             # one entry cannot identify its package or authorize imported modules.
             manifest = importlib.import_module("omnicrawler.plugins.package_manifest")
             identity = importlib.import_module("omnicrawler.plugins.identity")
-            key = identity.public_key_bytes_from_pem(trust_source) if trust_source else None
+            key = getattr(decision, "maintainer_public_key", None) or (
+                identity.public_key_bytes_from_pem(trust_source) if trust_source else None
+            )
             package = manifest.verify_package(
-                directory, maintainer_public_key=key, require_maintainer=maintainer or installed
+                directory, maintainer_public_key=key, require_maintainer=maintainer
             )
             if (package.package_type, package.package_id) != ("plugin", _PLUGIN_ID):
                 raise ValueError("签名包并非 document-workbench 插件")

@@ -28,7 +28,7 @@ from ..security.egress import EgressBroker
 from ..security.policy import NetworkTargetPolicy
 from . import session_crypto, session_state
 from .browser_data import collect_virtual_items, wait_for_data
-from .browser_engines import run_actions_for_page
+from .browser_engines import merge_iframe_documents, run_actions_for_page
 from .browser_guards import strip_cross_origin_credentials
 from .browser_launch import (
     launch_playwright_browser,
@@ -232,10 +232,18 @@ class PlaywrightPool:
                 # known error document: that would hide its status under a
                 # timeout and trigger an unrelated renderer retry. Keep the
                 # bounded DOM for explicit authentication and diagnostics.
-                if response is not None and 400 <= response.status <= 599:
+                # 集成：错误文档上 lane5 的默认 actions 同样不得运行。
+                error_document = response is not None and 400 <= response.status <= 599
+                if error_document:
                     browser_config = {}
-                run_actions_for_page(page, browser_config.get("actions", []),
-                                     trace=request.meta.get("_browser_action_trace"), attempt=attempt + 1)
+                configured_actions = browser_config.get("actions", [])
+                default_actions = request.meta.get("_default_browser_actions")
+                run_actions_for_page(
+                    page,
+                    [] if error_document else configured_actions if configured_actions else (
+                        default_actions if isinstance(default_actions, list) else []
+                    ),
+                    trace=request.meta.get("_browser_action_trace"), attempt=attempt + 1)
                 def read(expression: str, current_page: Any = page) -> Any:
                     return current_page.evaluate(expression)
                 readiness = wait_for_data(read, browser_config.get("readiness", {}),
@@ -252,7 +260,19 @@ class PlaywrightPool:
                     )
                     body = html.encode("utf-8")
                 else:
-                    body = page.content().encode("utf-8")
+                    # ISSUE-13：page.content() 只有主框架，子框架（iframe）
+                    # 内容整段丢失。逐个读取子框架文档并入主文档；
+                    # 单个框架读取失败只跳过该框架，不拖垮整页。
+                    main_html = page.content()
+                    frame_docs: list[tuple[str, str]] = []
+                    for frame in getattr(page, "frames", []) or []:
+                        if frame is getattr(page, "main_frame", None):
+                            continue
+                        try:
+                            frame_docs.append((str(frame.url), frame.content()))
+                        except Exception as exc:  # noqa: BLE001
+                            LOGGER.debug("iframe 内容读取失败，跳过该框架: %s", type(exc).__name__)
+                    body = merge_iframe_documents(main_html, frame_docs).encode("utf-8")
                 final_url = page.url
                 self.egress.authorize(final_url, purpose="browser", count_request=False)
                 maximum = int(self.config.section("http").get("max_response_bytes", 50_000_000))

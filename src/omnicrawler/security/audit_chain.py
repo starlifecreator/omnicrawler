@@ -73,7 +73,14 @@ class AuditChain:
         for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
             if not line.strip():
                 continue
-            record = json.loads(line)
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                # 坏行不让启动崩掉：链头停在最后一条合法记录，
+                # 篡改/截断由 verify() 检出并定位行号。
+                continue
+            if not isinstance(record, dict):
+                continue
             self._last_seq = int(record.get("seq", self._last_seq))
             self._last_hash = str(record.get("record_hash", self._last_hash))
 
@@ -200,10 +207,22 @@ class AuditChain:
         verified = 0
 
         if self.path.is_file():
-            for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
+            lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+            for line_number, line in enumerate(lines, 1):
                 if not line.strip():
                     continue
-                record = json.loads(line)
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    broken.append({"seq": None, "line": line_number,
+                                   "problems": ["不是合法 JSON（行被篡改或截断）"]})
+                    expected_seq += 1
+                    continue
+                if not isinstance(record, dict):
+                    broken.append({"seq": None, "line": line_number,
+                                   "problems": ["记录不是 JSON 对象"]})
+                    expected_seq += 1
+                    continue
                 verified += 1
                 problems: list[str] = []
                 seq = record.get("seq")
@@ -215,7 +234,7 @@ class AuditChain:
                 if record_hash(payload) != record.get("record_hash"):
                     problems.append("record_hash 重算不一致（载荷被篡改）")
                 if problems:
-                    broken.append({"seq": seq, "problems": problems})
+                    broken.append({"seq": seq, "line": line_number, "problems": problems})
                 prev_hash = str(record.get("record_hash", prev_hash))
                 expected_seq += 1
 

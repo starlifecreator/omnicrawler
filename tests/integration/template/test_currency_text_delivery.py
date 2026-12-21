@@ -47,8 +47,9 @@ def test_price_recipe_preserves_source_currency_in_sqlite_and_exports(tmp_path: 
         saved, = state.rows("SELECT data_json FROM records WHERE run_id=?", (result["run_id"],))
         data = json.loads(saved["data_json"])
         assert [data[f] for f in fields] == expected
-        # Both source symbols are observations; neither is an inferred ISO code.
-        assert data.get("currency") in ("", None)
+        # ISSUE-11: the declared-but-empty currency field is filled from the
+        # price symbol (GBP); old_price's $ must not overwrite it.
+        assert data.get("currency") == "GBP"
     exported, = [json.loads(s)["data"] for s in Path(files["jsonl"]).read_text(encoding="utf-8").splitlines()]
     assert [exported[f] for f in fields] == expected
     with Path(files["csv"]).open(encoding="utf-8-sig", newline="") as stream:

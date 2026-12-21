@@ -30,7 +30,7 @@ class OmniCrawlError(Exception):
     exit_code = 1
 
     def as_info(self) -> ErrorInfo:
-        return ErrorInfo(self.code, str(self), self.retryable, self.suggestion)
+        return ErrorInfo(self.code, _safe_message(self), self.retryable, self.suggestion)
 
 
 class PolicyBlockedError(PermissionError, OmniCrawlError):
@@ -175,8 +175,14 @@ class ExtractionError(OmniCrawlError):
 
 
 def _safe_message(exc: BaseException) -> str:
-    """空 message 兜底（源B P2#65）：异常无消息时退化为类型名，避免输出空串。"""
-    message = str(exc).strip()
+    """空 message 兜底（源B P2#65）：异常无消息时退化为类型名，避免输出空串。
+
+    同时过统一脱敏层：异常消息常带原始 URL 一段（裸 user:pass@host /
+    token=…），describe_error 是 CLI/GUI 的统一错误出口，不得回显凭据。
+    """
+    from ..security.redaction import redact_exception_text
+
+    message = redact_exception_text(str(exc).strip())
     return message or exc.__class__.__name__
 
 
@@ -213,7 +219,7 @@ def describe_error(exc: BaseException) -> ErrorInfo:
         key = exc.args[0] if exc.args else ""
         return ErrorInfo(
             "key_error",
-            f"缺少必需的键: {key!r}",
+            f"缺少必需的键: {_safe_message(Exception(str(key)))!r}",
             False,
             "请检查配置文件或数据结构是否缺少该字段，或检查键名拼写。",
         )

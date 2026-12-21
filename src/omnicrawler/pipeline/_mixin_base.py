@@ -71,6 +71,8 @@ class _PipelineBase:
     _transformers: list[Any]
     template_monitor: TemplateMonitor
     _api_discoveries: list[dict[str, Any]]
+    _delivery_notices: list[dict[str, Any]]
+    _run_budget: dict[str, Any]
     run_control: RunControl
     _failed_delivery: tuple[str, dict[str, Any]] | None = None
     regression_library: RegressionLibrary

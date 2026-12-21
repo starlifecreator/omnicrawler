@@ -25,6 +25,7 @@ from ..core.run_state import (
     require_transition,
 )
 from ..core.utils import json_text, utcnow
+from ..security.redaction import redact_deep, redact_exception_text
 
 if TYPE_CHECKING:
     import sqlite3
@@ -92,13 +93,13 @@ class RunsMixin:
             current, target = require_transition(str(row["status"]), target)
             self.conn.execute(
                 "UPDATE runs SET finished_at=?, status=?, summary_json=? WHERE run_id=?",
-                (utcnow(), target, json_text(summary), run_id),
+                (utcnow(), target, json_text(redact_deep(summary)), run_id),
             )
             if current != target:
                 self.conn.execute(
                     "INSERT INTO run_state_events(run_id, from_state, to_state, reason, details_json, created_at) "
                     "VALUES(?,?,?,?,?,?)",
-                    (run_id, current, target, "finish", json_text(summary), utcnow()),
+                    (run_id, current, target, "finish", json_text(redact_deep(summary)), utcnow()),
                 )
 
     def save_page_markdown_receipt(self, run_id: str, receipt: dict[str, Any]) -> None:
@@ -108,7 +109,7 @@ class RunsMixin:
                 "UPDATE runs SET summary_json=json_set(summary_json,'$.page_markdown',json(?)) "
                 "WHERE run_id=? AND status IN ('succeeded','partial_success') AND "
                 "json_extract(summary_json,'$.page_markdown.status') IN ('pending','failed')",
-                (json_text(receipt), run_id),
+                (json_text(redact_deep(receipt)), run_id),
             )
             if cursor.rowcount != 1:
                 raise ValueError("此运行没有待完成或失败的正文交付")
@@ -133,7 +134,7 @@ class RunsMixin:
             self.conn.execute(
                 "INSERT INTO run_state_events(run_id, from_state, to_state, reason, details_json, created_at) "
                 "VALUES(?,?,?,?,?,?)",
-                (run_id, current, target, reason, json_text(details or {}), utcnow()),
+                (run_id, current, target, redact_exception_text(reason), json_text(redact_deep(details or {})), utcnow()),
             )
             return target
 
@@ -222,7 +223,7 @@ class RunsMixin:
                 ON CONFLICT(run_id, stage, idempotency_key) DO UPDATE SET
                     status=excluded.status, payload_json=excluded.payload_json, updated_at=excluded.updated_at
                 """,
-                (run_id, stage, idempotency_key, status, json_text(payload), utcnow()),
+                (run_id, stage, idempotency_key, status, json_text(redact_deep(payload)), utcnow()),
             )
 
     @contextmanager
@@ -368,7 +369,7 @@ class RunsMixin:
             cursor = self.conn.execute(
                 "UPDATE export_commits SET status='succeeded', result_json=?, updated_at=? "
                 "WHERE idempotency_key=? AND status='running'",
-                (json_text(result), utcnow(), idempotency_key),
+                (json_text(redact_deep(result)), utcnow(), idempotency_key),
             )
             if cursor.rowcount != 1:
                 raise ValueError("导出提交不存在、已完成或状态无效")
@@ -386,7 +387,7 @@ class RunsMixin:
             cursor = self.conn.execute(
                 "UPDATE export_commits SET status='failed', result_json=?, updated_at=? "
                 "WHERE idempotency_key=? AND status='running'",
-                (json_text({"error": error[:4000]}), utcnow(), idempotency_key),
+                (json_text({"error": redact_exception_text(error)[:4000]}), utcnow(), idempotency_key),
             )
             if cursor.rowcount != 1:
                 raise ValueError("导出提交不存在或状态无效")

@@ -19,6 +19,9 @@ from omnicrawler.extraction.item_path import (
     ItemPathCandidate as ItemPathCandidate,
 )
 from omnicrawler.extraction.item_path import (
+    _segment as _segment,
+)
+from omnicrawler.extraction.item_path import (
     is_close_call as is_close_call,
 )
 from omnicrawler.extraction.item_path import (
@@ -380,10 +383,13 @@ def _json_fields(sample: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     too_deep: list[str] = []
     omitted: list[str] = []
 
-    def label_for(path: str) -> str:
-        """优先用叶子键的中文标签；重名则退回完整路径（保证列名唯一）。"""
-        leaf = path.rsplit(".", 1)[-1]
-        label = _JSON_FIELD_NAMES.get(leaf.casefold(), leaf)
+    def label_for(path: str, key: str) -> str:
+        """优先用叶子键的中文标签；重名则退回完整路径（保证列名唯一）。
+
+        ★ 2026-12-12：叶子键名改为**显式传入**，不再从路径字符串里 `rsplit(".")`
+        反推 —— 引号键（`['a.b']`）里有点，反推会切出半个键名。
+        """
+        label = _JSON_FIELD_NAMES.get(key.casefold(), key)
         if label not in fields:
             return label
         candidate, index = path, 2
@@ -392,36 +398,41 @@ def _json_fields(sample: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             index += 1
         return candidate
 
-    def add_column(path: str, value: Any) -> None:
+    def add_column(path: str, value: Any, key: str) -> None:
         if len(fields) >= _JSON_FIELDS_CAP:
             omitted.append(path)
             return
-        fields[label_for(path)] = {"path": path}
+        fields[label_for(path, key)] = {"path": path}
 
-    def visit(path: str, value: Any, depth: int) -> None:
+    def visit(path: str, value: Any, depth: int, key: str) -> None:
         if isinstance(value, dict):
             if depth >= _JSON_NESTING_CAP:
                 too_deep.append(path)
                 return
-            for key, child in value.items():
-                segment = str(key)
-                if not is_representable(segment):
-                    continue  # 无法表达成 JSONPath ⇒ 由 _json_configs 统一提醒
-                visit(f"{path}.{segment}", child, depth + 1)
+            for child_key, child in value.items():
+                # ★ 2026-12-12：键名含点 / 方括号时必须走引号键。此前这里按
+                #   `f"{path}.{key}"` 拼，含点键会生成**取不到值**的列，而
+                #   `unrepresentable_path_keys()` 已不再提醒 ⇒ 静默空列。
+                segment = _segment(str(child_key))
+                if segment is None:
+                    continue  # 空键名无法表达成 JSONPath ⇒ 由 _json_configs 统一提醒
+                visit(f"{path}{segment}", child, depth + 1, str(child_key))
             return
         if isinstance(value, list):
             if value and all(isinstance(item, dict) for item in value[:5]):
                 nested_arrays.append(path)
                 return
-            add_column(path, value)
+            add_column(path, value, key)
             return
-        add_column(path, value)
+        add_column(path, value, key)
 
     for key, value in sample.items():
-        segment = str(key)
-        if not is_representable(segment):
+        segment = _segment(str(key))
+        if segment is None:
             continue
-        visit(segment, value, 0)
+        # 顶层沿用既有的裸 key 写法（`id` 而不是 `.id`）；引号键原样保留。
+        root = segment[1:] if segment.startswith(".") else segment
+        visit(root, value, 0, str(key))
 
     if nested_arrays:
         notes.append(
@@ -461,6 +472,26 @@ def _item_path_advice(
         else f"记录路径有多个接近的候选，已取最高分 {chosen.path}"
     )
     return [f"{head}；可用 --item-path 改选。候选：{listing}"]
+
+
+def _apply_seed_gate(config: dict[str, Any], url: str, advisories: list[str] | None = None) -> dict[str, Any]:
+    """ISSUE-14：生成配置必须零编辑可运行。
+
+    生成器能分析该地址、生成的配置却因缺 ``allow_private_network``
+    被私网门禁拦下（本地/内网种子零编辑 4/4 rc=1），是生成器与门禁
+    不一致。种子本身是私网/回环地址时，把门禁项带齐并明示；
+    公网种子不写该项（私网拦截保持默认开启）。
+    """
+    from omnicrawler.security.policy import is_private_target
+
+    if is_private_target(url):
+        config.setdefault("http", {})["allow_private_network"] = True
+        if advisories is not None:
+            advisories.append(
+                "种子为本地/内网地址，生成配置已带 http.allow_private_network: true"
+                "（零编辑可运行）；抓取公网地址前请移除该项。"
+            )
+    return config
 
 
 def _json_configs(
@@ -513,19 +544,19 @@ def _json_configs(
         unrepresentable = unrepresentable_path_keys(sample)
         if unrepresentable:
             advisories.append(
-                "样本里这些键名含 `.` 或 `[]`，现有 JSONPath 无法表达，已跳过："
+                "样本里这些键名为空，无法用 JSONPath 表达，已跳过："
                 + "、".join(unrepresentable[:5])
             )
         advisories.extend(notes)
 
-    return {
+    return _apply_seed_gate({
         "project": {"name": project_name},
         "source": {"kind": "rest", "seeds": [url]},
         "crawl": {"max_pages": 1, "same_host": True},
         "http": {"user_agent": user_agent("+bot"), "respect_robots": True},
         "extract": {"mode": "json", "item_path": chosen_path, "fields": fields},
         "outputs": {"jsonl": True, "csv": True, "xlsx": True},
-    }
+    }, url, advisories)
 
 
 # ── 自我验证：把"猜出来的配置"拿真实抽取器跑一遍 ────────────────────────
@@ -967,7 +998,7 @@ def _embedded_config(
     if advisories is not None:
         advisories.extend(describe_choice(records, url))
         advisories.extend(notes)
-    return config
+    return _apply_seed_gate(config, url, advisories)
 
 
 def analyze_to_config(
@@ -1082,7 +1113,16 @@ def analyze_to_config(
         if f.get("count_selector"):
             rule["count_selector"] = f["count_selector"]
         if f.get("examples"):
-            rule["examples"] = f["examples"]
+            # ISSUE-14：示例去重保序（旧生成 YAML 同一示例重复 3 次）
+            rule["examples"] = list(dict.fromkeys(str(item) for item in f["examples"]))
+        # ISSUE-14：同名字段不得静默覆盖；同选择器去重，不同选择器加后缀
+        if name in fields_dict:
+            if fields_dict[name].get("selector") == rule.get("selector"):
+                continue
+            suffix = 2
+            while f"{name}_{suffix}" in fields_dict:
+                suffix += 1
+            name = f"{name}_{suffix}"
         fields_dict[name] = rule
 
     # 走查 R3.1：**只在真需要时才用浏览器**。
@@ -1167,6 +1207,7 @@ def analyze_to_config(
     #   `select_nodes` 上千次 —— 而两次输入完全相同，结果必然相同。
     #   配置是 dict（要原样写进 YAML），所以结果挂在**模块级**弱引用表里，
     #   以 id(config)+html 的摘要为键；调用方用 `verified_report()` 取。
+    _apply_seed_gate(config, url, advisories)
     remember_report(config, html, _check_verified(config, html))
     return config
 

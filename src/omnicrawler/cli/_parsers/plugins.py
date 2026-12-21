@@ -16,7 +16,7 @@ def configure(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
         "plugins_command",
         nargs="?",
         default=None,
-        help="子命令：audit | scaffold-contract2 | catalogs（省略则列出已注册插件）",
+        help="子命令：audit | scaffold-contract2 | catalogs | ensure-pdf（省略则列出已注册插件）",
     )
     # #77 Phase 1：plugins catalogs list|add|remove —— 多索引（每源独立验签）的增删查
     plugins.add_argument(

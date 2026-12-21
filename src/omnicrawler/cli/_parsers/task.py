@@ -152,6 +152,10 @@ def configure(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     capabilities.add_argument("--portable-paths", action="store_true", help="把运行路径写成可移植占位符")
     security_report = sub.add_parser("security-report", help="汇总任务实际网络访问边界和安全例外")
     security_report.add_argument("--config", "-c", required=True, help="任务配置文件路径")
+    security_report.add_argument(
+        "--verify-audit", action="store_true",
+        help="只校验 egress 审计哈希链完整性（篡改检出并定位行号）；不通过时退出码非零",
+    )
     recovery = sub.add_parser("recovery", help="查看并执行任务恢复中心操作")
     recovery.add_argument("--config", "-c", required=True, help="任务配置文件路径（YAML）")
     recovery.add_argument(

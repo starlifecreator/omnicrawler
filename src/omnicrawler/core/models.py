@@ -159,3 +159,7 @@ class ProcessResult:
     confirmed_empty: bool = False
     # Optional, bounded machine-readable explanation, never an extra user record.
     extraction_diagnostic: dict[str, str | int] | None = None
+    # Delivery-shape notice that accompanies records (e.g. whole-page fallback,
+    # auto-structured split). Unlike extraction_diagnostic it never discards
+    # records; the pipeline surfaces it in the run summary warnings.
+    delivery_notice: dict[str, Any] | None = None

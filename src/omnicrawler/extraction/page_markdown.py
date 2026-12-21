@@ -195,7 +195,9 @@ def render_page(
     selected, reason = _select(document)
     for header in selected.find_all("header"):
         # A headline in an article's header is part of the document, not a site masthead.
-        if not header.find_parent("article") and not (reason in {"main", "legacy-prose"} and header.find(["h1", "h2"])):
+        # 集成（lane6×上游）：带 h1/h2 的 header 是文档标题而非站点页眉，
+        # 任何选区理由下都保留（上游 main/legacy-prose 是其子集）。
+        if not header.find_parent("article") and not header.find(["h1", "h2"]):
             header.decompose()
     for image in selected.find_all("img"):
         image.replace_with(NavigableString(str(image.get("alt", ""))))  # never embed tracking pixels

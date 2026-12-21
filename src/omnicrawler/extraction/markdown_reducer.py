@@ -27,6 +27,13 @@ _HEADING_RE = re.compile(r"^h([1-6])$")
 _LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
 
+def _code_language(attrs: list[tuple[str, str | None]]) -> str:
+    """ISSUE-12：从 ``class="language-python"`` 保留代码块语言标记。"""
+    classes = dict(attrs).get("class", "") or ""
+    match = re.search(r"(?:language|lang)-([A-Za-z0-9_+.-]+)", classes)
+    return match.group(1) if match else ""
+
+
 class _ReducerParser(HTMLParser):
     """把 HTML 转换为近似 GitHub-Flavored Markdown 的文本流。"""
 
@@ -35,6 +42,8 @@ class _ReducerParser(HTMLParser):
         self.delivery = delivery
         self._literal: str | None = None
         self._literal_parts: list[str] = []
+        self._literal_lang = ""
+        self._pre_lang = ""
         self._first_row = self._row_header = False
         self._row_cells = 0
         self._cell_boundary = False
@@ -63,6 +72,9 @@ class _ReducerParser(HTMLParser):
             return
         if self.delivery:
             if self._literal:
+                # lane6：<pre><code class=language-x> 的语言在内层 code 上。
+                if tag == "code" and self._literal == "pre" and not self._literal_lang:
+                    self._literal_lang = _code_language(attrs)
                 return
             if self._td_cells:
                 # A GFM cell stays on one line: preserve a visible separation
@@ -75,21 +87,26 @@ class _ReducerParser(HTMLParser):
                 self._flush_newline()
                 self._literal = tag
                 self._literal_parts = []
+                self._literal_lang = _code_language(attrs)
                 return
-            if tag == "table":
-                self._first_row = True
-            if tag == "tr":
-                self._row_header, self._row_cells = False, 0
+            # 表格行/列计数在下方统一处理（lane6 去重，避免 delivery 双计）；
+            # 上游的 cell_boundary 复位保留在此。
             if tag in {"th", "td"}:
                 self._cell_boundary = False
-                self._row_header |= tag == "th"
-                self._row_cells += 1
             if tag in {"a", "strong", "b", "em", "i"}:
                 self._flush_newline()
+        if tag == "table":
+            self._first_row = True
+        if tag == "tr":
+            self._row_header, self._row_cells = False, 0
+        if tag in {"th", "td"}:
+            self._row_header |= tag == "th"
+            self._row_cells += 1
         if tag == "pre":
             self._in_pre = True
+            self._pre_lang = _code_language(attrs)
             self._flush_newline()
-            self.out.append("```\n")
+            self.out.append(f"```{self._pre_lang}\n")
             return
         match = _HEADING_RE.match(tag)
         if match:
@@ -99,12 +116,14 @@ class _ReducerParser(HTMLParser):
             return
         if tag in {"ul", "ol"}:
             self._list_stack.append("1. " if tag == "ol" else "- ")
+            self._pending_newline = True
             self._flush_newline()
             return
         if tag == "li":
             self._flush_newline()
             prefix = self._list_stack[-1] if self._list_stack else "- "
-            self.out.append(prefix)
+            indent = "  " * max(0, len(self._list_stack) - 1)
+            self.out.append(indent + prefix)
             if self._list_stack and (prefix.startswith(("1.", "2.")) or self.delivery and prefix[0].isdigit()):
                 self._list_stack[-1] = f"{int(prefix.rstrip('. ')) + 1}. "
             return
@@ -114,9 +133,11 @@ class _ReducerParser(HTMLParser):
             self.out.append("[")
             return
         if tag == "img":
-            src = dict(attrs).get("src", "")
+            attr = dict(attrs)
+            src = attr.get("src", "") or ""
             if src:
-                self.out.append(f"![image]({src})")
+                alt = re.sub(r"[\[\]]", "", attr.get("alt", "") or "image").strip() or "image"
+                self.out.append(f"![{alt}]({src})")
             return
         if tag == "strong" or tag == "b":
             self.out.append("**")
@@ -125,6 +146,12 @@ class _ReducerParser(HTMLParser):
             self.out.append("*")
             return
         if tag == "code":
+            if self._in_pre:
+                lang = _code_language(attrs)
+                if lang and not self._pre_lang and self.out and self.out[-1] == "```\n":
+                    self.out[-1] = f"```{lang}\n"
+                    self._pre_lang = lang
+                return
             self.out.append("`")
             return
         if tag == "br":
@@ -158,12 +185,14 @@ class _ReducerParser(HTMLParser):
                 self._skip_depth -= 1
             return
         if self.delivery and self._literal:
+            if tag == "code" and self._literal == "pre":
+                return
             if tag == self._literal:
                 value = "".join(self._literal_parts)
                 longest = max((len(run) for run in re.findall(r"`+", value)), default=0)
                 if tag == "pre":
                     fence = "`" * max(3, longest + 1)
-                    self.out.append(f"{fence}\n{value.rstrip(chr(10))}\n{fence}\n\n")
+                    self.out.append(f"{fence}{self._literal_lang}\n{value.rstrip(chr(10))}\n{fence}\n\n")
                 elif value:
                     ticks = "`" * max(1, longest + 1)
                     self.out.append(f"{ticks} {value} {ticks}" if longest else f"{ticks}{value}{ticks}")
@@ -188,7 +217,11 @@ class _ReducerParser(HTMLParser):
             self.out.append("*")
             return
         if tag == "code":
-            self.out.append("`")
+            if not self._in_pre:
+                self.out.append("`")
+            return
+        if _HEADING_RE.match(tag):
+            self._pending_newline = True
             return
         if tag in {"ul", "ol"}:
             if self._list_stack:
@@ -205,7 +238,7 @@ class _ReducerParser(HTMLParser):
         if tag == "tr":
             # B-P3-4：行尾补闭合竖线，形成完整 GFM 表格行。
             self.out.append("|\n")
-            if self.delivery and self._first_row and self._row_header:
+            if self._first_row and self._row_header and self._row_cells:
                 self.out.append("|" + " --- |" * self._row_cells + "\n")
             self._first_row = False
             return
@@ -237,6 +270,8 @@ class _ReducerParser(HTMLParser):
         if self._in_pre:
             self.out.append(data)
             return
+        if not self.delivery and data.strip():
+            self._flush_newline()
         if self._td_cells:
             # 表格单元格文本只进单元格缓冲，结束标签统一补竖线分隔（B-P3-4）。
             self._td_cells[-1] += data
@@ -246,12 +281,14 @@ class _ReducerParser(HTMLParser):
     def text(self) -> str:
         raw = "".join(self.out)
         if self.delivery:
-            return raw.strip()
+            return re.sub(r"\n{3,}", "\n\n", raw).strip()
         lines: list[str] = []
         for line in raw.splitlines():
             stripped = line.strip()
             if stripped:
-                lines.append(stripped)
+                # ISSUE-12：嵌套列表的缩进是结构，strip 会把它拍平。
+                indent = line[: len(line) - len(line.lstrip())] if re.match(r"^\s+[-*+]\s|^\s+\d+\.\s", line) else ""
+                lines.append(indent + stripped)
         return "\n".join(lines).strip()
 
 

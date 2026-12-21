@@ -46,9 +46,13 @@ def test_workbook_and_binary_payloads_remain_attachments(tmp_path, monkeypatch):
         package.writestr("xl/workbook.xml", "<workbook/>")
     workbook = book.getvalue()
     monkeypatch.setattr(mimetypes, "guess_type", lambda *_: ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", None))
+    # ISSUE-06：PDF 魔数载荷改走 pdf 处理器进主记录流，不再是附件
+    # （document.csv 旧断言与合并后语义冲突，单独断言在下方）。
+    pdf_result = _local_result(tmp_path, "document.csv", b"%PDF-1.4\n")
+    assert choose_processor(pdf_result) == "pdf"
     for filename, data in [("ledger.xlsx", workbook), ("misnamed.csv", workbook),
                            ("legacy.csv", bytes.fromhex("d0cf11e0a1b11ae1")), ("bytes.tsv", b"col\na\x00b"),
-                           ("document.csv", b"%PDF-1.4\n"), ("broken.csv", b"\xff\xfeA")]:
+                           ("broken.csv", b"\xff\xfeA")]:
         result = _local_result(tmp_path, filename, data)
         assert result.body == data
         assert result.request.kind == "asset" or choose_processor(result) == "binary"

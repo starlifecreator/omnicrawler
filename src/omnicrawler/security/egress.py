@@ -22,7 +22,9 @@ from ..core.errors import (
 )
 from ..core.utils import utcnow
 from . import tls_scope
+from .audit_chain import GENESIS_HASH, record_hash
 from .policy import NetworkTargetPolicy, _bound_fifo
+from .redaction import redact_deep, redact_exception_text, redact_url_for_storage
 
 _SENSITIVE_HEADER = re.compile(
     # ★ 2026-12-02 补齐：末尾 $ 改成「结尾形式」，与 `fetching.browser_guards` 已有的
@@ -202,6 +204,12 @@ class EgressBroker:
         self._audit_failures = 0
         self._capability_counts: dict[str, int] = {}
         self._circuits: dict[str, tuple[int, float]] = {}
+        # ISSUE-15：egress 审计哈希链状态（seq / prev_hash），首次写入时
+        # 从既有文件尾部恢复，使跨进程重启链不断裂。校验入口见
+        # ``security_audit.verify_egress_audit`` / ``security-report --verify-audit``。
+        self._audit_seq = 0
+        self._audit_prev_hash = GENESIS_HASH
+        self._audit_chain_bootstrapped = False
 
     @classmethod
     def emergency_disconnect_all(cls) -> None:
@@ -351,7 +359,7 @@ class EgressBroker:
             try:
                 port = parts.port or (443 if scheme in {"https", "wss"} else 80)
             except ValueError as exc:
-                raise EgressDisabledError(f"目标地址端口不合法: {url}") from exc
+                raise EgressDisabledError(f"目标地址端口不合法: {redact_url_for_storage(url)}") from exc
             if self.allowed_ports and port not in self.allowed_ports:
                 raise EgressDisabledError(f"端口未获批准: {port}")
             if self.allowed_domains and not _domain_matches(host, self.allowed_domains):
@@ -370,6 +378,11 @@ class EgressBroker:
             raise
 
         credential_headers = sorted(key for key in (headers or {}) if _SENSITIVE_HEADER.match(key))
+        # ★ URL 内嵌凭据（userinfo）与凭据头同等对待：只能发往批准域名/用途，
+        #   跨主机重定向带 userinfo 一律 fail-closed，错误归因准确指向凭据作用域，
+        #   不再伪装成 DNS/安全策略失败。
+        if parts.username is not None or parts.password is not None:
+            credential_headers = sorted({*credential_headers, "url-userinfo"})
         if credential_headers and (
             purpose not in self.credential_purposes
             or not self.credential_domains
@@ -590,6 +603,7 @@ class EgressBroker:
                 "enabled": self.audit_enabled,
                 "path": str(self.audit_path),
                 "write_failures": self._audit_failures,
+                "last_seq": getattr(self, "_audit_seq", 0),
             }
 
     #: 出网审计单文件上限（字节）；超过轮转成 ``.1``。
@@ -612,21 +626,82 @@ class EgressBroker:
         except OSError:
             return
 
+    def _bootstrap_audit_chain(self) -> None:
+        """从既有审计文件恢复链头（调用方须持有 ``_audit_lock``）。
+
+        旧格式（无链字段）文件：seq 从既有行数续起、prev_hash 为创世值，
+        校验时会把旧段报为 ``unchained`` —— 旧记录无法证明完整性，
+        不假装它可校验。尾部坏行跳过（不因一行篡改让 broker 起不来，
+        篡改由校验入口检出并定位）。
+        """
+        self._audit_chain_bootstrapped = True
+        try:
+            lines = self.audit_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return
+        non_empty = [line for line in lines if line.strip()]
+        self._audit_seq = len(non_empty)
+        for line in reversed(non_empty):
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(record, dict) and isinstance(record.get("seq"), int) \
+                    and isinstance(record.get("record_hash"), str):
+                self._audit_seq = max(self._audit_seq, int(record["seq"]))
+                self._audit_prev_hash = str(record["record_hash"])
+                return
+
+    @staticmethod
+    def _redact_audit_details(details: dict[str, Any]) -> dict[str, Any]:
+        """审计明细落盘前脱敏：reason/error/detail 里嵌的 URL 凭据不得进审计链。
+
+        url 字段已由 :func:`redact_url_for_audit` 处理，但异常文本旁路
+        （``https://user:<口令>@host`` 拼进 reason）此前原样落盘 ——
+        审计文件是 append-only 长留存，泄漏进去撤不回来。
+        """
+        # 集成（lane1×lane7）：统一走 redact_deep —— 异常文本级脱敏
+        # （含裸凭据@主机整段丢弃）+ 嵌套结构递归 + 敏感键名整段遮蔽，
+        # 严格强于逐字段 redact_log_text。
+        redacted: dict[str, Any] = redact_deep(details)
+        return redacted
+
     def _audit(self, event: str, *, url: str = "", **details: Any) -> None:
         if not self.audit_enabled:
             return
-        record = {"timestamp": utcnow(), "event": event, "url": redact_url_for_audit(url), **details}
-        rendered = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+        # ★ 审计是 append-only：reason/error/detail 等自由文本在写入前统一脱敏
+        #   （见 _redact_audit_details / redact_deep），记录在锁内组装以便
+        #   seq/prev_hash/record_hash 与写入原子一致。
         try:
             self.audit_path.parent.mkdir(parents=True, exist_ok=True)
             with self._audit_lock:
+                # getattr 兜底：__new__ 直构的测试/嵌入 broker 未跑 __init__。
+                if not getattr(self, "_audit_chain_bootstrapped", False):
+                    self._audit_seq = getattr(self, "_audit_seq", 0)
+                    self._audit_prev_hash = getattr(
+                        self, "_audit_prev_hash", GENESIS_HASH
+                    )
+                    self._bootstrap_audit_chain()
+                record: dict[str, Any] = {
+                    "timestamp": utcnow(),
+                    "event": event,
+                    "url": redact_url_for_audit(url),
+                    **self._redact_audit_details(details),
+                    "seq": self._audit_seq + 1,
+                    "prev_hash": self._audit_prev_hash,
+                }
+                record["record_hash"] = record_hash(record)
+                rendered = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
                 self._rotate_audit_if_needed(len(rendered))
                 with self.audit_path.open("a", encoding="utf-8") as handle:
                     handle.write(rendered)
+                # 写成功才推进链头：写失败不留序号空洞冒充完整链。
+                self._audit_seq = int(record["seq"])
+                self._audit_prev_hash = str(record["record_hash"])
         except OSError as exc:
             # Network policy and budget enforcement are independent of a local
             # audit sink.  Failing closed here would turn a full log disk into a
             # hidden availability failure after request accounting has begun.
             with self._audit_lock:
                 self._audit_failures += 1
-            LOGGER.warning("Unable to append egress audit event: %s", exc)
+            LOGGER.warning("Unable to append egress audit event: %s", redact_exception_text(str(exc)))

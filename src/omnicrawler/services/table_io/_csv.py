@@ -8,7 +8,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
-from omnicrawler.core.utils import excel_safe
+from omnicrawler.core.utils import excel_safe, xml_illegal_char_count
 
 from ._common import (
     _DECODE_CHUNK_BYTES,
@@ -141,11 +141,17 @@ def _write_csv_iter(
     pe = _ProgressEmitter(options.get("on_write_progress"))
     written = 0
     truncated_cells = 0
+    cleaned_cells = sum(1 for column in columns if xml_illegal_char_count(column))
+    cleaned_chars = sum(xml_illegal_char_count(column) for column in columns)
 
     def safe_cell(value: Any) -> Any:
-        nonlocal truncated_cells
+        nonlocal truncated_cells, cleaned_cells, cleaned_chars
         if isinstance(value, str) and len(value) > _MAX_CELL_CHARS:
             truncated_cells += 1
+        removed = xml_illegal_char_count(value)
+        if removed:
+            cleaned_cells += 1
+            cleaned_chars += removed
         return excel_safe(value)
 
     with atomic_output(path, options) as tmp:
@@ -167,11 +173,15 @@ def _write_csv_iter(
                 written += len(buf)
                 buf.clear()
         pe.flush(written=written, total=total or 0)
-    warnings = (
-        [f"CSV 有 {truncated_cells} 个单元格超过应用字符上限（{_MAX_CELL_CHARS} 字符），内容已截断"]
-        if truncated_cells
-        else []
-    )
-    return {"rows": written, "columns": columns, "encoding": encoding, "truncated_cells": truncated_cells, "warnings": warnings}
+    warnings = []
+    if cleaned_cells:
+        warnings.append(
+            f"CSV 有 {cleaned_cells} 个单元格含控制字符等 XML 非法字符，"
+            f"已清洗 {cleaned_chars} 个字符（保留正常文本）"
+        )
+    if truncated_cells:
+        warnings.append(f"CSV 有 {truncated_cells} 个单元格超过应用字符上限（{_MAX_CELL_CHARS} 字符），内容已截断")
+    return {"rows": written, "columns": columns, "encoding": encoding, "truncated_cells": truncated_cells,
+            "cleaned_cells": cleaned_cells, "cleaned_chars": cleaned_chars, "warnings": warnings}
 
 

@@ -62,6 +62,16 @@ class Registry:
         self.escape_hatch_events: list[dict[str, Any]] = []
         self._resources: list[Any] = []
         self._error_lock = threading.Lock()
+        # ISSUE-16.1：插件加载成本明示（加载/跳过计数 + 耗时），
+        # 由 plugin_loader 填写，describe() 对外展示。
+        self.plugin_load_stats: dict[str, Any] = {
+            "loaded": 0,
+            "skipped_unenabled": 0,
+            "skipped_unreferenced": 0,
+            "stray_files_ignored": 0,
+            "load_ms_total": 0.0,
+            "per_plugin_ms": {},
+        }
 
     def register_source(self, name: str, factory: Factory) -> None:
         self._register(self.sources, name, factory)
@@ -247,6 +257,10 @@ class Registry:
             raise ValueError(f"插件名称重复: {key}")
         bucket[key] = factory
 
+    def isolated_plugins(self) -> list[dict[str, str]]:
+        """本轮被隔离禁用的插件（ISSUE-05）：加载失败只禁用自身，整跑降 partial。"""
+        return [dict(item) for item in self.plugin_errors if item.get("level") == "isolated"]
+
     def describe(self) -> dict[str, Any]:
         return {
             "sources": sorted(self.sources),
@@ -268,6 +282,7 @@ class Registry:
                 "backgrounds": sorted(self.backgrounds),
             },
             "plugins": [f"{item.name}@{item.version}" for item in self.plugins],
+            "plugin_load_stats": self.plugin_load_stats,
             "plugin_details": [
                 {
                     "name": item.name,
@@ -289,4 +304,5 @@ class Registry:
                 for item in self.plugins
             ],
             "errors": list(self.plugin_errors),
+            "isolated": self.isolated_plugins(),
         }

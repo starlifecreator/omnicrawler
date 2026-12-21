@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..core.models import FetchResult
 from ..core.utils import json_text, utcnow
+from ..security.redaction import redact_deep, redact_url_for_storage
 
 if TYPE_CHECKING:
     import sqlite3
@@ -35,7 +36,7 @@ class ArtifactsMixin:
             row = self.conn.execute(
                 "SELECT etag, last_modified FROM responses "
                 "WHERE (final_url=? OR url=?) ORDER BY id DESC LIMIT 1",
-                (url, url),
+                (redact_url_for_storage(url), redact_url_for_storage(url)),
             ).fetchone()
         if row is None:
             return {}
@@ -70,13 +71,15 @@ class ArtifactsMixin:
         self._require_run_id(run_id)
         if not action.strip():
             raise ValueError("Audit action cannot be empty")
+        # 审计详情落盘前统一脱敏；哈希链与 SQLite 用同一份脱敏后对象。
+        details = redact_deep(details or {})
         chain = getattr(self, "_audit_chain", None)
         if chain is None:
             with self._lock, self.conn:
                 self.conn.execute(
                     "INSERT INTO audit_events(run_id, action, actor, details_json, created_at) "
                     "VALUES(?,?,?,?,?)",
-                    (run_id, action, actor, json_text(details or {}), utcnow()),
+                    (run_id, action, actor, json_text(details), utcnow()),
                 )
             return
 
@@ -87,7 +90,7 @@ class ArtifactsMixin:
             run_id=run_id,
             action=action,
             actor=actor,
-            event=details or {},
+            event=details,
         )
         with self._lock, self.conn:
             self.conn.execute(
@@ -102,7 +105,7 @@ class ArtifactsMixin:
 
     def save_artifact(self, run_id: str, result: FetchResult, path: Path) -> None:
         self._require_run_id(run_id)
-        values = (run_id, result.request.fingerprint, result.final_url, str(path), result.content_type,
+        values = (run_id, result.request.fingerprint, redact_url_for_storage(result.final_url), str(path), result.content_type,
                   len(result.body), result.content_hash, utcnow())
         with self._lock, self.conn:
             inserted = self.conn.execute(
@@ -127,5 +130,5 @@ class ArtifactsMixin:
                     )
                     ON CONFLICT(run_id,request_fingerprint,source_url,sha256) DO NOTHING
                     """,
-                    (*values, run_id, result.request.fingerprint, result.final_url, result.content_hash),
+                    (*values, run_id, result.request.fingerprint, redact_url_for_storage(result.final_url), result.content_hash),
                 )

@@ -10,6 +10,7 @@ from ..core.config import AppConfig
 from ..core.models import CrawlRequest, ExtractedRecord, FetchResult
 from ..core.utils import atomic_write, redact_headers, utcnow
 from ..security.paths import require_workspace_path
+from ..security.redaction import redact_deep, redact_url_for_storage
 
 # B-P3-6：回归 fixture 压缩体与解压后大小上限（20 MiB），防止畸形 gzip 解压爆炸内存。
 _MAX_FIXTURE_BODY_BYTES = 20 * 1024 * 1024
@@ -33,8 +34,11 @@ def _read_bounded_gzip(path: Path) -> bytes:
 
 
 def _record_snapshot(records: list[ExtractedRecord]) -> list[dict[str, Any]]:
-    return [{"source_url": record.source_url, "record_type": record.record_type,
-             "data": record.data} for record in records]
+    # 落盘与回放比对共用同一脱敏形态：source_url 丢 userinfo/遮敏感
+    # query，data 递归脱敏；两侧同口径，canary 不进 fixture 文件。
+    return [{"source_url": redact_url_for_storage(record.source_url),
+             "record_type": record.record_type,
+             "data": redact_deep(record.data)} for record in records]
 
 
 def _canonical(value: Any) -> str:
@@ -72,12 +76,12 @@ class RegressionLibrary:
             "schema_version": 2,
             "captured_at": utcnow(),
             "request": {
-                "url": result.request.url,
+                "url": redact_url_for_storage(result.request.url),
                 "method": result.request.method,
                 "kind": result.request.kind,
                 "render": result.request.render,
             },
-            "final_url": result.final_url,
+            "final_url": redact_url_for_storage(result.final_url),
             "status": result.status,
             "headers": redact_headers(result.headers),
             "elapsed_seconds": result.elapsed_seconds,

@@ -335,9 +335,30 @@ def excel_integer_needs_text(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and abs(value) >= 10**15
 
 
+#: XML 1.0 非法字符：C0 控制字符（保留 \t \n \r）、非字符 U+FFFE/U+FFFF
+#: 与孤立代理。xlsx 是 XML 包，openpyxl 对这类字符抛 IllegalCharacterError；
+#: 第八期 T15 实测单页 \x00\x01 即打死整轮导出（ISSUE-04）。CSV 同样经
+#: excel_safe 出口，NUL 等字符会让下游解析器整表失败，一并清洗；
+#: 原文仍保留在 records.jsonl（JSON 转义）与断点库，清洗计数由导出层报 warning。
+_XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff\ud800-\udfff]")
+
+
+def strip_xml_illegal_chars(value: str) -> str:
+    """去掉 XML 1.0 非法字符（保留 \\t \\n \\r 与正常文本）。"""
+    return _XML_ILLEGAL_RE.sub("", value)
+
+
+def xml_illegal_char_count(value: Any) -> int:
+    """字符串中 XML 非法字符个数（非字符串为 0）；导出层据此计数并报 warning。"""
+    if not isinstance(value, str):
+        return 0
+    return len(_XML_ILLEGAL_RE.findall(value))
+
+
 def excel_safe(value: Any, max_length: int = 32700, *, preserve_integer_precision: bool = False) -> Any:
     """Excel/CSV 单元格安全化（S4.4 ③：pdfx.safe_cell 统一委托此处）。
 
+    - 清洗 XML 非法字符（控制字符等，ISSUE-04：不清洗则 xlsx 整轮崩溃）
     - 截断超长字符串（Excel 单格上限 32767）
     - 公式注入防护：以 = + - @ 开头且非纯数字的字符串前加单引号
     """
@@ -347,6 +368,8 @@ def excel_safe(value: Any, max_length: int = 32700, *, preserve_integer_precisio
         return str(value)
     if not isinstance(value, str):
         return value
+    if _XML_ILLEGAL_RE.search(value):
+        value = _XML_ILLEGAL_RE.sub("", value)
     value = value[:max_length]
     # S4.5 P3#127：数字含科学计数法（1e10）不被误伤
     # ★ 2026-11-27：试过"先在整串里找 = + - @ 再决定要不要检查"，实测**更慢**

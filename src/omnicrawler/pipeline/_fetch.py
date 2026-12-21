@@ -14,6 +14,7 @@ from ..fetching.authentication import check_authentication
 from ..fetching.routing import browser_decision
 from ..plugins.plugin_advice import choose_fetch_advice
 from ..plugins.plugin_runtime import prepare_request
+from ..security.redaction import redact_url_for_storage, strip_url_userinfo
 from ._mixin_base import _PipelineBase
 
 LOGGER = logging.getLogger("omnicrawler")
@@ -110,7 +111,7 @@ class _PipelineFetch(_PipelineBase):
                     origin = urlsplit(request.url)
                     self.metrics.increment(
                         "omnicrawler_crawl_delay_clamped_total",
-                        origin=f"{origin.scheme}://{origin.netloc}",
+                        origin=f"{origin.scheme}://{urlsplit(strip_url_userinfo(request.url)[0]).netloc}",
                         declared=str(clamped[0]),
                         effective=str(clamped[1]),
                     )
@@ -172,18 +173,27 @@ class _PipelineFetch(_PipelineBase):
                 "omnicrawler_browser_decisions_total", reason=decision.code,
                 action="upgrade" if decision.escalate and fallback_enabled else "keep_http",
             )
+            if decision.escalate and not fallback_enabled:
+                LOGGER.warning(
+                    "页面需要浏览器渲染（%s），但 http.auto_browser_fallback 已关闭；"
+                    "本次只交付静态 HTML。开启该选项或改用 browser 来源可拿到完整内容: %s",
+                    decision.reason, request.url,
+                )
         if (
             name != "browser"
             and decision.escalate
             and fallback_enabled
         ):
-            LOGGER.info("自动切换浏览器模式: %s (%s)", request.url, decision.reason)
+            LOGGER.info("自动切换浏览器模式: %s (%s)", redact_url_for_storage(request.url), decision.reason)
             self.metrics.record_stage("http_before_browser", result.elapsed_seconds)
             self.metrics.increment("omnicrawler_http_before_browser_bytes_total", len(result.body), reason=decision.code)
             escalation_meta = {
                 "escalated_from": name, "escalation_reason_code": decision.code,
                 "http_before_browser_seconds": result.elapsed_seconds,
                 "http_before_browser_bytes": len(result.body),
+                # ISSUE-08：无限滚动/加载更多的默认动作策略；用户配置了
+                # browser.actions 时以用户配置为准（浏览器层裁决）。
+                "_default_browser_actions": decision.default_actions(),
             }
             browser_request = CrawlRequest(
                 url=request.url, method=request.method, headers=request.headers, body=request.body,

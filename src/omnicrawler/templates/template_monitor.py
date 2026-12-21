@@ -8,6 +8,7 @@ from typing import Any
 from ..core.config import AppConfig
 from ..core.models import ExtractedRecord, FetchResult
 from ..core.utils import atomic_write, safe_filename
+from ..security.redaction import redact_url_for_storage
 from .template_health import StructureSnapshot
 
 
@@ -20,6 +21,10 @@ class TemplateObservation:
     field_success: float
     invalidated: bool
     suggestions: tuple[str, ...]
+    #: ISSUE-16.6 warning 分级：none（健康）/ info（仅提示，如结构漂移
+    #: 但字段满分）/ warning（字段部分失败）/ error（模板失效）。
+    #: 满分结果不被结构噪音淹没，靠这一字段与 summary.severity_counts 分流。
+    severity: str = "none"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -62,18 +67,26 @@ class TemplateMonitor:
         if previous is None:
             legacy_path = self.directory / f"{safe_filename(template_id)}.json"
             legacy = StructureSnapshot.load(legacy_path) if legacy_path.is_file() else None
-            if legacy is not None and legacy.source_url == result.final_url:
+            if legacy is not None and legacy.source_url == redact_url_for_storage(result.final_url):
                 previous = legacy
         similarity = current.similarity(previous) if previous else 1.0
         field_success = sum(successes.values()) / max(1, len(successes)) if successes else 1.0
-        if similarity >= 0.75 and field_success >= 0.7:
+        # ISSUE-16.6 分级判据：失效/警告由**字段成功率**决定（交付质量），
+        # 结构相似度只作提示 —— 结构漂移但字段满分的结果是满分交付，
+        # 此前 similarity<0.45 直接判 invalid，warning 噪音淹没满分结果。
+        if field_success >= 0.7:
             status = "healthy"
-        elif similarity >= 0.45 and field_success >= 0.4:
+            severity = "info" if similarity < 0.75 else "none"
+        elif field_success >= 0.4:
             status = "warning"
+            severity = "warning"
         else:
             status = "invalid"
+            severity = "error"
         suggestions: list[str] = []
-        if similarity < 0.75:
+        if similarity < 0.75 and field_success >= 0.7:
+            suggestions.append("页面结构与基线不同，但字段提取正常（仅提示，无需处理）")
+        elif similarity < 0.75:
             suggestions.append("页面结构发生变化，请重新运行可视化选字段")
         if field_success < 0.7:
             suggestions.append("关键字段成功率下降，请检查选择器或启用浏览器模式")
@@ -81,12 +94,13 @@ class TemplateMonitor:
             suggestions.append("当前模板已标记失效；先使用通用自动提取作为回退")
         observation = TemplateObservation(
             template_id,
-            result.final_url,
+            redact_url_for_storage(result.final_url),
             status,
             round(similarity, 4),
             round(field_success, 4),
             status == "invalid",
             tuple(suggestions),
+            severity,
         )
         self.directory.mkdir(parents=True, exist_ok=True)
         current.save(snapshot_path)
@@ -101,10 +115,15 @@ class TemplateMonitor:
         return observation
 
     def summary(self) -> dict[str, Any]:
+        severity_counts = {"none": 0, "info": 0, "warning": 0, "error": 0}
+        for item in self.observations:
+            severity_counts[item.severity] = severity_counts.get(item.severity, 0) + 1
         return {
             "observations": len(self.observations),
             "warnings": sum(item.status == "warning" for item in self.observations),
             "invalid": sum(item.invalidated for item in self.observations),
+            "severity_counts": severity_counts,
+            "notices": severity_counts.get("info", 0),
             "latest": self.observations[-1].to_dict() if self.observations else None,
             "directory": str(self.directory),
         }

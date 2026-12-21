@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from ..core.bounded_io import read_bounded
 from ..core.config import AppConfig
 from ..core.errors import PolicyBlockedError, ResponseTooLargeError
+from .redaction import redact_exception_text, strip_url_userinfo
 from .robots_signals import (
     RobotsSignals,
     header_items,
@@ -30,37 +31,31 @@ from .robots_specificity import ConservativeRobots
 LOGGER = logging.getLogger(__name__)
 
 
-#: URL 里的 userinfo（`scheme://user:pass@host` 那一段）。
-_USERINFO = re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)(?P<userinfo>[^/\s@]+@)")
-
-
 def _redact_exception_text(text: str) -> str:
-    """把异常消息里可能出现的**凭据**换掉。
+    """异常文本脱敏：委托统一层 :func:`redaction.redact_exception_text`。
 
-    ★ 2026-12-03（实测）：主机部分在日志里早已脱敏（`https://alice:<redacted>@host`），
-    但 `detail` 直接拿了 `str(exc)` —— 而异常消息里常带着原始 URL 的一段。实测：
-
-        InvalidURL: nonnumeric port: 'tok_ABCDEF123456'
-
-    这一行同时进了 **WARNING 日志** 和 **审计事件**（后者是 append-only）。
-    判据：审计记录里不得出现凭据 —— 能定位来源就够了，不需要密码。
+    ★ 2026-12-21：此前本文件自带一份实现，只覆盖 robots 分类路径；
+    DNS 失败的 PolicyBlockedError 用 f-string 把含口令的整段
+    ``user:pass@host`` 拼进异常消息、没过脱敏，口令经异常文本旁路
+    泄进日志/诊断/错误中心/导出/状态库（第八期 redaction 探针）。
+    现在所有异常文本共用同一脱敏层，禁止再各写一份。
     """
-    # userinfo：整段丢掉（与 `redact_url_for_audit` 同一取舍：连用户名也不留）。
-    text = _USERINFO.sub(lambda m: m.group("scheme") + "<redacted>@", text)
-    # ★ 带 scheme 的形式挡不住**真实形态**。实测异常消息长这样：
-    #
-    #     InvalidURL: nonnumeric port: 'tok_ABCDEF123456@nonexistent.invalid'
-    #
-    # —— 没有 `scheme://` 前缀，凭据裸落在引号里。所以还得挡「不带 scheme 的 userinfo」：
-    # 只要看到 `密码@主机` 这种形状（`@` 前面是一串不含空白/引号的字符），
-    # 就把 `@` 前面那一段换掉。
-    text = re.sub(r"(?<![\w/:])[^\s\x22\x27<>@/]+@(?=[\w.-]+)", "<redacted>@", text)
-    # 常见凭据字段：`token=...` / `api_key=...` / `password=...` 这类形式。
-    return re.sub(
-        r"(?i)\b(token|api[_-]?key|password|passwd|secret|authorization)\b\s*[=:]\s*\S+",
-        r"\1=<redacted>",
-        text,
-    )
+    return redact_exception_text(text)
+
+
+def _origin_of(url: str) -> str:
+    """origin（scheme://host[:port]），**永不含 userinfo**。
+
+    robots 缓存键与 robots.txt 请求地址都用它：带 userinfo 的 origin
+    会把凭据送进 DNS/Host 头与日志，且同一站点带/不带凭据会变成两个
+    缓存条目。
+    """
+    try:
+        clean, _username, _password = strip_url_userinfo(url)
+    except ValueError:
+        clean = url
+    parts = urlsplit(clean)
+    return f"{parts.scheme}://{parts.netloc}"
 
 
 def classify_robots_error(exc: Exception) -> tuple[str, str]:
@@ -371,6 +366,11 @@ class NetworkTargetPolicy:
         self._lock = threading.Lock()
 
     def addresses(self, host: str, port: int) -> tuple[str, ...]:
+        # ★ 防御层：调用方若把整段 ``user:pass@host`` 当主机名传进来
+        #   （urllib 的 Request.host 正是这个形态），先剥 userinfo 再解析，
+        #   绝不把凭据喂给 DNS、更不能拼进异常消息。
+        if "@" in host:
+            host = host.rsplit("@", 1)[-1]
         key = (host.casefold(), port)
         now = time.monotonic()
         with self._lock:
@@ -383,7 +383,7 @@ class NetworkTargetPolicy:
             ))
         except socket.gaierror as exc:
             if self.fail_closed:
-                raise PolicyBlockedError(f"DNS解析失败，已按安全策略阻止访问: {host}: {exc}") from exc
+                raise PolicyBlockedError(_redact_exception_text(f"DNS解析失败，已按安全策略阻止访问: {host}: {exc}")) from exc
             return ()
         with self._lock:
             self._cache[key] = (now + self.ttl, values)
@@ -403,12 +403,12 @@ class NetworkTargetPolicy:
         values = self.addresses(host, port)
         if not values:
             if self.fail_closed:
-                raise PolicyBlockedError(f"DNS解析未返回可用地址: {host}")
+                raise PolicyBlockedError(_redact_exception_text(f"DNS解析未返回可用地址: {host}"))
             return (host,)
         if not self.allow_private:
             blocked = [value for value in values if is_disallowed_address(value)]
             if blocked:
-                raise PolicyBlockedError(f"域名解析到内网或保留地址: {', '.join(blocked)}")
+                raise PolicyBlockedError(_redact_exception_text(f"域名解析到内网或保留地址: {', '.join(blocked)}"))
         return values
 
     def allowed(self, url: str) -> tuple[bool, str]:
@@ -591,8 +591,7 @@ class RobotsPolicy:
     def allowed(self, url: str) -> bool:
         if not self.enabled:
             return True
-        parts = urlsplit(url)
-        origin = f"{parts.scheme}://{parts.netloc}"
+        origin = _origin_of(url)
         now = time.monotonic()
         with self._lock:
             entry = self._cache.get(origin)
@@ -624,7 +623,7 @@ class RobotsPolicy:
             policy = entry.policy
         if isinstance(policy, bool):
             return policy
-        return policy.can_fetch(self.user_agent, url)
+        return policy.can_fetch(self.user_agent, strip_url_userinfo(url)[0])
 
     def _load(
         self,
@@ -986,8 +985,7 @@ class RobotsPolicy:
         ★ 只读缓存，不触发网络请求（与 crawl_delay_for 同一纪律）。
         存在的意义：钳制会改变实际抓取节奏，用户必须能查到「为什么变慢了」。
         """
-        parts = urlsplit(url)
-        origin = f"{parts.scheme}://{parts.netloc}"
+        origin = _origin_of(url)
         return self.crawl_delay_clamps.get(origin)
 
     def crawl_delay_for(self, url: str) -> float | None:
@@ -996,8 +994,7 @@ class RobotsPolicy:
         ★ 只读**已缓存**的 robots 结果：本方法**不触发**网络请求。
         调用方应在 `allowed(url)` 之后读它（那次调用已保证 robots 已加载）。
         """
-        parts = urlsplit(url)
-        origin = f"{parts.scheme}://{parts.netloc}"
+        origin = _origin_of(url)
         return self.crawl_delays.get(origin)
 
     def sitemaps_for(self, url: str) -> tuple[str, ...]:
@@ -1008,8 +1005,7 @@ class RobotsPolicy:
         「没有声明」与「有声明但为空」在调用侧是同一件事，而空元组不会
         逼调用方写 `or []`）。
         """
-        parts = urlsplit(url)
-        origin = f"{parts.scheme}://{parts.netloc}"
+        origin = _origin_of(url)
         return tuple(self.sitemaps.get(origin, ()))
 
     def request_rate_for(self, url: str) -> tuple[int, int] | None:
@@ -1017,8 +1013,7 @@ class RobotsPolicy:
 
         ★ 只读缓存、不额外发请求。**只用于提示与诊断**，不改变抓取节奏。
         """
-        parts = urlsplit(url)
-        origin = f"{parts.scheme}://{parts.netloc}"
+        origin = _origin_of(url)
         return self.request_rates.get(origin)
 
     def signals_for(self, url: str) -> RobotsSignals:
@@ -1026,8 +1021,7 @@ class RobotsPolicy:
 
         ★ 只读缓存、不额外发请求；返回的是**记录对象**，没有任何放行语义。
         """
-        parts = urlsplit(url)
-        origin = f"{parts.scheme}://{parts.netloc}"
+        origin = _origin_of(url)
         return self.signals.get(origin, RobotsSignals())
 
     #: 4xx 的 robots.txt 是**正常情况**（站点没有配 robots），不是"加载失败"。

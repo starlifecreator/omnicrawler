@@ -35,6 +35,7 @@ from ..extraction.html_tools import (
     discover_links,
     document_base_url,
     node_attr,
+    node_text,
     parse_html_shared,
     select_nodes,
 )
@@ -312,19 +313,32 @@ class GenericSource:
             #   本用例第一版就是这么发现问题的（`Left contains 2 more items`）。
             # Annotate only existing discoverable anchors. Neither a <link> in <head>
             # nor a selector pointing outside follow_xpath grants a new target.
+            # ISSUE-10：分页链接默认识别（rel=next / 下一页文案 / page=N+1），
+            # 不再要求先配 priority_pagination + priority 策略才有优先级；
+            # 显式 selector 仍可追加标注。优先级只排在普通链接之前、
+            # 显式 focus 关键词之后（见 _child 的 0.5 档位）。
             rotation = crawl_section.get("priority_pagination", {})
             next_urls: set[str] = set()
-            if rotation and crawl_section.get("strategy") == "priority" and can_crawl:
-                selector = rotation.get("selector")
-                for node in select_nodes(document, selector or "a[rel]"):
-                    if (getattr(node, "name", None) or getattr(node, "tag", None)) != "a":
-                        continue
-                    if not selector and "next" not in (node_attr(node, "rel") or "").casefold().split():
-                        continue
+            if can_crawl:
+                selector = rotation.get("selector") if isinstance(rotation, dict) else None
+                for node in select_nodes(document, "a[href]"):
                     href = node_attr(node, "href")
                     target = canonicalize_url(base_url, href) if href else None
-                    if target:
-                        next_urls.add(_strip_attribution(target, extra_strip) if strip_attribution else target)
+                    if not target:
+                        continue
+                    normalized = _strip_attribution(target, extra_strip) if strip_attribution else target
+                    if _is_pagination_next(node, normalized, result.final_url):
+                        next_urls.add(normalized)
+                if selector and crawl_section.get("strategy") == "priority":
+                    for node in select_nodes(document, selector):
+                        if (getattr(node, "name", None) or getattr(node, "tag", None)) != "a":
+                            continue
+                        href = node_attr(node, "href")
+                        target = canonicalize_url(base_url, href) if href else None
+                        if target:
+                            next_urls.add(
+                                _strip_attribution(target, extra_strip) if strip_attribution else target
+                            )
             seen_targets: set[str] = set()
             for href, label, link_kind in discover_links(document):
                 url = canonicalize_url(base_url, href)
@@ -344,10 +358,8 @@ class GenericSource:
                 elif is_media and (download.get("media") or self.kind == "media"):
                     discovered.append(self._child(result, url, "asset", label))
                 elif can_crawl and link_kind == "link":
-                    child = self._child(result, url, "page", label, html_page=True)
+                    child = self._child(result, url, "page", label, pagination=url in next_urls, html_page=True)
                     if allowed_links is None or href.strip() in allowed_links:
-                        if url in next_urls:
-                            child.meta["_priority_next"] = True
                         discovered.append(child)
                     else:
                         result.meta["discovery_filtered_links"].append({
@@ -361,17 +373,67 @@ class GenericSource:
         #   与「翻页配置没写」表现一模一样（只抓第一页，运行成功）。
         #   游标（`next_path`）仍只对 rest/graphql 生效：它要求 **JSON 响应体**，
         #   对 HTML 页面无意义（真去解析会得到 invalid_pagination_response 的噪音）。
-        if self.kind in {"rest", "graphql"}:
+        if self.kind in {"rest", "graphql"} and self.source.get("pagination"):
             discovered.extend(self._discover_api_next(result))
         elif _is_link_header_pagination(self.source.get("pagination", {})):
             discovered.extend(self._discover_api_next(result))
-        if self.config.section("crawl").get("priority_pagination"):
-            for child in discovered:
-                if child.meta.get("_api_pagination_generated"):
-                    child.meta["_priority_next"] = True
+        elif not self.source.get("pagination"):
+            # ISSUE-07：无分页配置时默认跟随 Link: rel=next 与 JSON
+            # next_cursor/next_url 等标准续页信号，至页数/请求预算上限。
+            discovered.extend(self._discover_auto_api_next(result))
+        for child in discovered:
+            if child.meta.get("_api_pagination_generated"):
+                child.meta["_priority_next"] = True
+                if child.priority < 0.5:
+                    child.priority = 0.5
         return discovered
 
-    def _child(self, result: FetchResult, url: str, kind: str, label: str, *, html_page: bool = False) -> CrawlRequest:
+    def _discover_auto_api_next(self, result: FetchResult) -> list[CrawlRequest]:
+        """无显式分页配置时的默认续页：Link 头优先，其次 JSON 游标字段。"""
+        if result.request.kind == "asset" or not (200 <= result.status < 300):
+            return []
+        target = ""
+        relations = _parse_link_header(_header_value(result.headers, "link"))
+        if relations.get("next"):
+            target = canonicalize_url(result.final_url, relations["next"]) or ""
+        if not target and "json" in result.content_type:
+            try:
+                payload = json.loads(decode_body(result))
+            except (ValueError, TypeError):
+                payload = None
+            found = _auto_cursor_target(payload, result.request.url) if payload is not None else ""
+            if found:
+                target = canonicalize_url(result.final_url, found) or ""
+        if not target or target == canonicalize_url(result.final_url, result.final_url):
+            return []
+        child = CrawlRequest(
+            target, method=result.request.method, headers=dict(result.request.headers),
+            body=result.request.body, kind=result.request.kind,
+            render=result.request.render, priority=max(result.request.priority, 0.5),
+            # 续页是同一列表的延续、不是更深一层：深度不递增，
+            # 否则 max_depth=3 会把 cursor 链在第 3 页截断（预算才是上限）。
+            depth=result.request.depth, parent_url=result.final_url,
+            meta={**result.request.meta, "_api_pagination_generated": True,
+                  "_priority_next": True, "_auto_pagination": True},
+        )
+        seen = list(result.request.meta.get("_api_pagination_seen", []))
+        if result.request.fingerprint not in seen:
+            seen.append(result.request.fingerprint)
+        if child.fingerprint in seen or len(seen) >= 2000:
+            result.meta["pagination_diagnostic"] = {
+                "pagination_kind": "auto", "stop_reason": "repeated_continuation",
+            }
+            return []
+        child.meta["_api_pagination_seen"] = seen
+        result.meta["pagination_diagnostic"] = {
+            "pagination_kind": "auto", "stop_reason": "next_request_generated",
+        }
+        return [child]
+
+    def _child(
+        self, result: FetchResult, url: str, kind: str, label: str,
+        *, pagination: bool = False, html_page: bool = False,
+    ) -> CrawlRequest:
         keywords = [str(item).casefold() for item in self.config.section("crawl").get("focus_keywords", [])]
         score = sum(1 for word in keywords if word in f"{url} {label}".casefold())
         priority: float
@@ -382,6 +444,10 @@ class GenericSource:
             priority = random.random()
         else:
             priority = float(score)
+            if pagination:
+                # 分页续页排在普通链接（0 分）之前、显式 focus 命中（≥1 分）之后：
+                # 小预算先命中下一页，又不推翻用户声明的聚焦方向。
+                priority = max(priority, 0.5)
             if html_page and strategy == "priority" and self._detail_path_prefixes:
                 # Match only the canonical URL's literal, case-sensitive path.
                 # Independent of anchor/host/query and segment-safe (/book != /booklet).
@@ -390,6 +456,9 @@ class GenericSource:
                 path = urllib.parse.urlsplit(url).path
                 if any(path == prefix or path.startswith(prefix + "/") for prefix in self._detail_path_prefixes):
                     priority += len(keywords) + 1
+        meta = {"root_url": result.request.meta.get("root_url", result.request.url), "anchor": label}
+        if pagination:
+            meta["_priority_next"] = True
         return CrawlRequest(
             url=url, kind=kind, priority=priority, depth=result.request.depth + 1,
             # 继承父请求的 render：浏览器源发现的子页必须同样渲染。否则同一页在
@@ -399,7 +468,7 @@ class GenericSource:
             # 且 JS 渲染的分页页（quotes.toscrape.com/js/page/N）拿不到内容。
             render=result.request.render,
             parent_url=result.final_url,
-            meta={"root_url": result.request.meta.get("root_url", result.request.url), "anchor": label},
+            meta=meta,
         )
 
     def _discover_xml(self, result: FetchResult) -> list[CrawlRequest]:
@@ -714,6 +783,92 @@ def _strip_attribution(url: str, extra: frozenset[str] = frozenset()) -> str:
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
 
+_NEXT_LABELS = frozenset({
+    "next", "next page", "下一页", "下页", "›", "»", ">", "→", "load more", "加载更多",
+})
+_PAGE_PARAMS = ("page", "paged", "p", "page_number", "page_num")
+
+
+def _page_number(url: str) -> int | None:
+    parts = urllib.parse.urlsplit(url)
+    query = urllib.parse.parse_qs(parts.query)
+    for name in _PAGE_PARAMS:
+        values = query.get(name)
+        if values and values[0].isdigit():
+            return int(values[0])
+    match = re.search(r"/page/(\d+)/?$", parts.path) or re.search(r"/(\d+)/?$", parts.path)
+    return int(match.group(1)) if match else None
+
+
+def _is_pagination_next(node: Any, target: str, current_url: str) -> bool:
+    """锚点是不是「下一页」：rel/文案/aria/class 信号，或页码恰好 +1。"""
+    rel = (node_attr(node, "rel") or "").casefold().split()
+    if "next" in rel:
+        return True
+    label = node_text(node).strip().casefold()
+    aria = (node_attr(node, "aria-label") or "").strip().casefold()
+    if label in _NEXT_LABELS or aria in _NEXT_LABELS or "下一页" in label:
+        return True
+    marker = " ".join(filter(None, [node_attr(node, "class"), node_attr(node, "id")])).casefold()
+    if re.search(r"(?:^|[-_\s])(?:next|pager-next|pagination-next)(?:$|[-_\s])", marker) \
+            and "prev" not in marker:
+        return True
+    # 页码 +1 且同主机同路径骨架：/list?page=2、/page/2、/list/2。
+    current_page = _page_number(current_url) or 1
+    target_page = _page_number(target)
+    if target_page != current_page + 1:
+        return False
+    current = urllib.parse.urlsplit(current_url)
+    nxt = urllib.parse.urlsplit(target)
+    if current.netloc != nxt.netloc:
+        return False
+    strip_page = lambda path: re.sub(r"/(?:page/)?\d+/?$", "", path)  # noqa: E731
+    return strip_page(current.path) == strip_page(nxt.path)
+
+
+_CURSOR_KEYS = (
+    ("next_cursor", "cursor"), ("cursor", "cursor"),
+    ("next_page_token", "page_token"), ("page_token", "page_token"),
+    ("after", "after"), ("next_after", "after"),
+)
+_NEXT_URL_KEYS = ("next_url", "next_page_url", "next_link", "next")
+
+
+def _auto_cursor_target(payload: Any, request_url: str) -> str:
+    """从 JSON 载荷找标准续页信号，返回下一页 URL（找不到返回空串）。
+
+    只认顶层与 pagination/meta/links 一层嵌套里的明确键名；
+    ``has_more: false`` 时不跟随。游标值拼回请求 URL 的对应参数。
+    """
+    if not isinstance(payload, dict):
+        return ""
+    scopes = [payload]
+    for key in ("pagination", "meta", "links", "paging", "page_info", "pageInfo"):
+        nested = payload.get(key)
+        if isinstance(nested, dict):
+            scopes.append(nested)
+    for scope in scopes:
+        if scope.get("has_more") is False or scope.get("hasMore") is False:
+            return ""
+    for scope in scopes:
+        for key in _NEXT_URL_KEYS:
+            value = scope.get(key)
+            if isinstance(value, dict):  # links.next = {href: ...} 形态
+                value = value.get("href") or value.get("url")
+            if isinstance(value, str) and (value.startswith(("http://", "https://", "/"))):
+                return value
+    existing = urllib.parse.parse_qs(urllib.parse.urlsplit(request_url).query)
+    for scope in scopes:
+        for key, parameter in _CURSOR_KEYS:
+            value = scope.get(key)
+            if value is None or value == "" or isinstance(value, (dict, list, bool)):
+                continue
+            if existing.get(parameter) == [str(value)]:
+                continue  # 服务端回了当前游标：不是下一页
+            return _replace_query(request_url, {parameter: str(value)})
+    return ""
+
+
 def _header_value(headers: Any, name: str) -> str:
     """按名字取响应头（大小写不敏感）。缺失返回空串。"""
     if not isinstance(headers, Mapping):
@@ -729,8 +884,8 @@ def _is_link_header_pagination(pagination: Any) -> bool:
     """该分页配置是否按响应头 `Link: rel="next"` 翻页。
 
     判定只看**显式声明**：`type` 是 `link-header` / `link` / `link_header`。
-    ★ 不按「有没有 Link 头」动态判定 —— 那会让同一份配置在不同站点上行为不同，
-    而分页语义必须是配置说了算（否则"少抓了几页"永远无法复现）。
+    显式配置走严格通道（重复续页报错）；无配置时走 `_discover_auto_api_next`
+    的默认通道（ISSUE-07：cursor/Link 默认跟随至预算，重复则停不报错）。
     """
     if not isinstance(pagination, Mapping):
         return False

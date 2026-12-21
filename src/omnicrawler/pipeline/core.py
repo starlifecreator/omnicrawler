@@ -123,7 +123,7 @@ class Pipeline(_PipelineBuilders, _PipelineExports, _PipelineFetch, _PipelineRun
                 if dependencies.egress is not None
                 else EgressBroker(config)
             )
-            self.registry = track(build_registry(config, self.egress))
+            self.registry = track(build_registry(config, self.egress, for_run=True))
             state_injected = dependencies.state is not None
             self._manage_state = not state_injected or dependencies.close_injected
             state = (
@@ -168,6 +168,17 @@ class Pipeline(_PipelineBuilders, _PipelineExports, _PipelineFetch, _PipelineRun
             )
             self.record_sinks = track(sinks) if self._manage_record_sinks else sinks
             self.metrics = RunMetrics()
+            if config.source_kind not in self.registry.sources:
+                isolated = self.registry.isolated_plugins()
+                detail = (
+                    "；被隔离禁用的插件：" + "；".join(
+                        f"{item.get('path', '')}（{item.get('category', '')}）" for item in isolated
+                    ) if isolated else ""
+                )
+                raise ValueError(
+                    f"source.kind={config.source_kind!r} 未注册——若它来自插件，"
+                    f"该插件可能未安装、未启用或已被隔离禁用{detail}"
+                )
             self.source = self.registry.sources[config.source_kind](config)
             self.scope = ScopePolicy(config)
             self.robots = RobotsPolicy(config, egress=self.egress)
@@ -206,6 +217,10 @@ class Pipeline(_PipelineBuilders, _PipelineExports, _PipelineFetch, _PipelineRun
             self._transformers = self._build_transformers()
             self.template_monitor = TemplateMonitor(config)
             self._api_discoveries: list[dict[str, Any]] = []
+            # 本轮可行动警告（PDF 零记录分类等）；每轮开始清空，见 _run。
+            self._run_warnings: list[str] = []
+            self._delivery_notices: list[dict[str, Any]] = []
+            self._run_budget: dict[str, Any] = {}
             self.run_control = RunControl(self.workspace)
             # ★ 2026-11-29：``tuning.run_control_poll_{min,max}_seconds``
             #   此前唯一的读者是 ``validate_config``（它在校验 min<=max），

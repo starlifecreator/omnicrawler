@@ -19,6 +19,12 @@ from ..core.proxy_config import parse_proxy_endpoint
 from ..core.utils import human_bytes, user_agent
 from ..security.egress import EgressBroker
 from ..security.policy import HostRateLimiter, NetworkTargetPolicy
+from ..security.redaction import (
+    extract_url_credentials,
+    redact_exception_text,
+    redact_url_for_storage,
+    strip_url_userinfo,
+)
 from .retry import backoff_seconds, parse_retry_config, retry_after_seconds
 
 # P2-3：按域名并发配额 + 三阶段钩子（延迟导入实例化，失败即回退默认）
@@ -77,7 +83,7 @@ class _PinnedAsyncNetworkBackend:
                 last_error = exc
         if last_error is not None:
             raise last_error
-        raise OSError(f"没有可连接的已批准地址: {host}:{port}")
+        raise OSError(redact_exception_text(f"没有可连接的已批准地址: {host}:{port}"))
 
     async def connect_unix_socket(
         self,
@@ -338,7 +344,7 @@ class HTTPXAsyncFetcher:
                     mirror_picked_host = (_urlsplit(rewritten).hostname or "").casefold() or None
                     request = request.with_url(rewritten)
             except Exception as exc:  # noqa: BLE001
-                LOGGER.warning("Mirror 路由失败，回退原 URL: %s", exc)
+                LOGGER.warning("Mirror 路由失败，回退原 URL: %s", redact_exception_text(str(exc)))
                 mirror_canonical = None
                 mirror_picked_host = None
         # S2.5.48：单/批统一同一限速器（to_thread 桥接同步等待）
@@ -403,11 +409,14 @@ class HTTPXAsyncFetcher:
                 current_url = request.url
                 method = request.method
                 content = request.body
+                hop_headers = dict(request.headers)
                 for redirect_count in range(max_redirects + 1):
                     purpose = "fetch" if redirect_count == 0 else "redirect"
-                    with self.egress.request(current_url, purpose=purpose, headers=request.headers):
+                    # userinfo 转 Authorization 头并剥离，作用域校验同同步路径。
+                    current_url, hop_headers = extract_url_credentials(current_url, hop_headers)
+                    with self.egress.request(current_url, purpose=purpose, headers=hop_headers):
                         async with client.stream(
-                            method, current_url, headers=request.headers, content=content,
+                            method, current_url, headers=hop_headers, content=content,
                         ) as response:
                             if response.status_code in {301, 302, 303, 307, 308} and response.headers.get("location"):
                                 if redirect_count >= max_redirects:
@@ -435,19 +444,19 @@ class HTTPXAsyncFetcher:
                                 if size > maximum:
                                     raise ResponseTooLargeError(f"响应超过大小限制: > {human_bytes(maximum)}")
                                 chunks.append(chunk)
-                            self.egress.record_response(size, url=str(response.url))
+                            self.egress.record_response(size, url=strip_url_userinfo(str(response.url))[0])
                             if auth_error:
                                 from .authentication import check_authentication
 
                                 check_authentication(self.config, FetchResult(
-                                    request, str(response.url), response.status_code,
+                                    request, strip_url_userinfo(str(response.url))[0], response.status_code,
                                     {key.lower(): value for key, value in response.headers.items()},
                                     b"".join(chunks), time.perf_counter() - started,
                                 ))
                                 response.raise_for_status()
-                            self.egress.record_success(str(response.url))
+                            self.egress.record_success(strip_url_userinfo(str(response.url))[0])
                             return FetchResult(
-                                request, str(response.url), response.status_code,
+                                request, strip_url_userinfo(str(response.url))[0], response.status_code,
                                 {key.lower(): value for key, value in response.headers.items()},
                                 b"".join(chunks), time.perf_counter() - started,
                             )
@@ -458,7 +467,7 @@ class HTTPXAsyncFetcher:
                 last = exc
                 if exc.response.status_code not in retry_statuses or attempt + 1 >= retries:
                     raise PermanentFetchError(
-                        f"HTTP {exc.response.status_code}: {exc.request.url}"
+                        f"HTTP {exc.response.status_code}: {redact_url_for_storage(str(exc.request.url))}"
                     ) from exc
                 self.egress.record_failure(current_url, error=f"HTTP {exc.response.status_code}")
                 wait = retry_after_seconds(exc.response.headers)
@@ -480,7 +489,7 @@ class HTTPXAsyncFetcher:
                 await asyncio.sleep(wait)
             except httpx.TransportError as exc:
                 last = exc
-                self.egress.record_failure(current_url, error=str(exc))
+                self.egress.record_failure(current_url, error=redact_exception_text(str(exc)))
                 if attempt + 1 >= retries:
                     raise
                 await asyncio.sleep(backoff_seconds(

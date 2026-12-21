@@ -7,7 +7,7 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from omnicrawler.core.utils import excel_integer_needs_text, excel_safe
+from omnicrawler.core.utils import excel_integer_needs_text, excel_safe, xml_illegal_char_count
 
 from ._common import (
     LOGGER,
@@ -208,6 +208,8 @@ def _write_xlsx_iter(
     ws.title = "结构化记录"
     ws.freeze_panes = "A2"
     # B-P2-18：表头单元格统一经 excel_safe 中和公式注入（数据行已处理，补齐表头面）。
+    cleaned_cells = sum(1 for column in columns if xml_illegal_char_count(column))
+    cleaned_chars = sum(xml_illegal_char_count(column) for column in columns)
     header = [WriteOnlyCell(ws, value=excel_safe(column)) for column in columns]
     for cell in header:
         cell.font = Font(bold=True, color="FFFFFF")
@@ -237,6 +239,10 @@ def _write_xlsx_iter(
                     value = row.get(key, "")
                     if excel_integer_needs_text(value):
                         text_integer_cells += 1
+                    removed = xml_illegal_char_count(value)
+                    if removed:
+                        cleaned_cells += 1
+                        cleaned_chars += removed
                     safe = excel_safe(value, preserve_integer_precision=True)
                     if isinstance(value, str) and (len(value) > 32700 or len(safe) > 32700):
                         truncated_cells += 1
@@ -258,6 +264,11 @@ def _write_xlsx_iter(
             except Exception:  # noqa: BLE001 - cleanup must not mask the conversion error
                 LOGGER.warning("无法完整关闭 XLSX 流式工作表", exc_info=True)
         wb.close()
+    if cleaned_cells:
+        warnings.append(
+            f"XLSX 有 {cleaned_cells} 个单元格含控制字符等 XML 非法字符，"
+            f"已清洗 {cleaned_chars} 个字符（保留正常文本）"
+        )
     if truncated_cells:
         warnings.append(f"XLSX 有 {truncated_cells} 个单元格超过应用字符上限，内容已截断")
     if text_integer_cells:
@@ -265,6 +276,7 @@ def _write_xlsx_iter(
     return {
         "rows": written, "columns": columns, "warnings": warnings, "sheet": "结构化记录",
         "omitted_records": seen - written, "truncated_cells": truncated_cells,
+        "cleaned_cells": cleaned_cells, "cleaned_chars": cleaned_chars,
     }
 
 

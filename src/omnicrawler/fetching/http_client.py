@@ -24,6 +24,12 @@ from ..core.proxy_config import parse_proxy_endpoint
 from ..core.utils import human_bytes, user_agent
 from ..security.egress import EgressBroker, NetworkCapability
 from ..security.policy import HostRateLimiter, NetworkTargetPolicy
+from ..security.redaction import (
+    extract_url_credentials,
+    redact_exception_text,
+    redact_url_for_storage,
+    strip_url_userinfo,
+)
 from .keepalive import KeepAlivePool, make_connection, response_is_reusable
 from .retry import backoff_seconds, parse_retry_config, retry_after_seconds
 from .session import get_cookie_session
@@ -145,16 +151,27 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved = urllib.parse.urljoin(req.full_url, newurl)
+        # ★ 重定向目标可能带 userinfo：剥离并转 Authorization 头后再授权，
+        #   凭据作用域校验（credential_domains）对它同样生效，跨主机 fail-closed。
+        #   绝不能把带 userinfo 的 URL 交给 urllib —— Request.host 会包含整段
+        #   user:pass@host，随后被当主机名喂 DNS 并拼进异常消息泄漏口令。
+        clean, auth_headers = extract_url_credentials(
+            resolved, {str(key): str(value) for key, value in req.header_items()}
+        )
         if self.egress is not None:
             self.egress.authorize(
-                resolved,
+                clean,
                 purpose=self.purpose,
-                headers={str(key): str(value) for key, value in req.header_items()},
+                headers=auth_headers,
                 capability=self.capability,
             )
         else:
-            self.target_policy.require(resolved)
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
+            self.target_policy.require(clean)
+        redirected = super().redirect_request(req, fp, code, msg, headers, clean)
+        if redirected is not None and "Authorization" in auth_headers:
+            if not redirected.has_header("Authorization"):
+                redirected.add_header("Authorization", auth_headers["Authorization"])
+        return redirected
 
 
 class _ApprovedConnectionMixin:
@@ -187,7 +204,7 @@ class _ApprovedConnectionMixin:
                 last_error = exc
         if last_error is not None:
             raise last_error
-        raise OSError(f"没有可连接的已批准地址: {self.host}:{self.port}")
+        raise OSError(redact_exception_text(f"没有可连接的已批准地址: {self.host}:{self.port}"))
 
 
 class PinnedHTTPConnection(_ApprovedConnectionMixin, http.client.HTTPConnection):
@@ -209,7 +226,10 @@ class PinnedHTTPHandler(urllib.request.HTTPHandler):
 
     def http_open(self, req):
         def connection(host: str, **kwargs: Any) -> PinnedHTTPConnection:
-            return PinnedHTTPConnection(host, target_policy=self.target_policy, **kwargs)
+            # 防御层：urllib 的 host 可能含 userinfo，连接层只认真实主机名。
+            return PinnedHTTPConnection(
+                host.rsplit("@", 1)[-1], target_policy=self.target_policy, **kwargs
+            )
 
         return self.do_open(connection, req)
 
@@ -222,7 +242,9 @@ class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
 
     def https_open(self, req):
         def connection(host: str, **kwargs: Any) -> PinnedHTTPSConnection:
-            return PinnedHTTPSConnection(host, target_policy=self.target_policy, **kwargs)
+            return PinnedHTTPSConnection(
+                host.rsplit("@", 1)[-1], target_policy=self.target_policy, **kwargs
+            )
 
         return self.do_open(connection, req, context=self.context)
 
@@ -305,7 +327,7 @@ def _pinned_factory(
     def factory(host: str, *, port: int, timeout: float) -> http.client.HTTPConnection:
         addresses = target_policy.approved_addresses(host, int(port))
         if not addresses:
-            raise OSError(f"没有可连接的已批准地址: {host}:{port}")
+            raise OSError(redact_exception_text(f"没有可连接的已批准地址: {host}:{port}"))
         # ★ 固定到第一个已批准地址：保持"这一次请求连哪一个"是确定且可审计的。
         pinned = str(addresses[0])
         if port == 443:
@@ -409,9 +431,14 @@ class HTTPFetcher:
             **{str(k): str(v) for k, v in self.config.section("source").get("headers", {}).items()},
             **request.headers,
         }
+        # ★ URL 内嵌凭据（userinfo）在此转 Authorization 头并剥离：
+        #   干净 URL 才进入 DNS/Host 头/限速/审计/异常消息。授权时把
+        #   Authorization 头交给 egress 做 credential_domains 作用域校验，
+        #   跨主机 fail-closed。原始 request 仅保留在内存中作身份。
+        clean_url, headers = extract_url_credentials(request.url, headers)
         last_error: Exception | None = None
         for attempt in range(retries):
-            self.limiter.wait(request.url)
+            self.limiter.wait(clean_url)
             if self._keep_alive and request.method.upper() in {"GET", "HEAD"}:
                 # ★ keep-alive 只用于**幂等的 GET/HEAD**：POST 等带副作用的请求复用连接
                 #   会在服务端"已处理但连接中断"时产生重放风险，收益也不值这个风险。
@@ -423,7 +450,7 @@ class HTTPFetcher:
                     raise
                 except (urllib.error.URLError, OSError, TimeoutError, ConnectionError) as exc:
                     last_error = exc
-                    self.egress.record_failure(request.url, error=str(exc))
+                    self.egress.record_failure(clean_url, error=redact_exception_text(str(exc)))
                     if attempt + 1 >= retries:
                         raise
                     time.sleep(backoff_seconds(
@@ -435,14 +462,14 @@ class HTTPFetcher:
                     continue
             started = time.perf_counter()
             raw_request = urllib.request.Request(
-                request.url,
+                clean_url,
                 data=request.body,
                 headers=headers,
                 method=request.method.upper(),
             )
             try:
                 with self.egress.request(
-                    request.url,
+                    clean_url,
                     purpose=self.purpose,
                     headers=headers,
                     capability=self.capability,
@@ -456,15 +483,15 @@ class HTTPFetcher:
                         wire_body = response.read(max_bytes + 1)
                         if len(wire_body) > max_bytes:
                             raise ResponseTooLargeError(f"响应超过大小限制: > {human_bytes(max_bytes)}")
-                        self.egress.record_response(len(wire_body), url=response.geturl())
-                        self.egress.record_success(response.geturl())
+                        self.egress.record_response(len(wire_body), url=strip_url_userinfo(response.geturl())[0])
+                        self.egress.record_success(strip_url_userinfo(response.geturl())[0])
                         body = self._decode_content(
                             wire_body, response_headers.get("content-encoding", ""), max_bytes
                         )
                         self.cookie_session.save()
                         return FetchResult(
                             request=request,
-                            final_url=response.geturl(),
+                            final_url=strip_url_userinfo(response.geturl())[0],
                             status=int(getattr(response, "status", 200)),
                             headers=response_headers,
                             body=body,
@@ -482,18 +509,18 @@ class HTTPFetcher:
                         raise ResponseTooLargeError(
                             f"响应超过大小限制: > {human_bytes(max_bytes)}"
                         ) from exc
-                    self.egress.record_response(len(wire_body), url=exc.geturl() or request.url)
+                    self.egress.record_response(len(wire_body), url=strip_url_userinfo(exc.geturl() or clean_url)[0])
                     check_authentication(self.config, FetchResult(
-                        request, exc.geturl() or request.url, exc.code, response_headers,
+                        request, strip_url_userinfo(exc.geturl() or clean_url)[0], exc.code, response_headers,
                         self._decode_content(wire_body, response_headers.get("content-encoding", ""), max_bytes),
                         time.perf_counter() - started,
                     ))
                 if exc.code == 304:
-                    self.egress.record_success(request.url)
+                    self.egress.record_success(clean_url)
                     response_headers = _flatten_headers(exc.headers)
                     return FetchResult(
                         request=request,
-                        final_url=exc.geturl() or request.url,
+                        final_url=strip_url_userinfo(exc.geturl() or clean_url)[0],
                         status=304,
                         headers=response_headers,
                         body=b"",
@@ -501,8 +528,8 @@ class HTTPFetcher:
                         meta={"not_modified": True},
                     )
                 if exc.code not in retry_cfg["status_codes"] or attempt + 1 >= retries:
-                    raise PermanentFetchError(f"HTTP {exc.code}: {request.url}") from exc
-                self.egress.record_failure(request.url, error=f"HTTP {exc.code}")
+                    raise PermanentFetchError(f"HTTP {exc.code}: {redact_url_for_storage(request.url)}") from exc
+                self.egress.record_failure(clean_url, error=f"HTTP {exc.code}")
                 wait = retry_after_seconds(dict(exc.headers.items()))
                 if wait is None:
                     wait = backoff_seconds(
@@ -519,7 +546,7 @@ class HTTPFetcher:
                 time.sleep(wait)
             except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
                 last_error = exc
-                self.egress.record_failure(request.url, error=str(exc))
+                self.egress.record_failure(clean_url, error=redact_exception_text(str(exc)))
                 if attempt + 1 >= retries:
                     raise
                 time.sleep(backoff_seconds(
@@ -561,10 +588,11 @@ class HTTPFetcher:
                 return outcome.result
             if remaining <= 0:
                 raise PermanentFetchError(
-                    f"重定向次数超过上限（{self.http.get('max_redirects', 10)}）: {request.url}"
+                    f"重定向次数超过上限（{self.http.get('max_redirects', 10)}）: {redact_url_for_storage(request.url)}"
                 )
             remaining -= 1
-            next_url = outcome.redirect_to
+            # 跳转目标的 userinfo 同样先转 Authorization 头再授权（作用域校验）。
+            next_url, headers = extract_url_credentials(outcome.redirect_to, headers)
             # ★ 安全边界：跳转目标必须重新过一遍出网授权（robots / 范围 / 凭据）。
             #   `authorize`（不是 `request`）—— 下一跳自己会再取一次并发槽。
             self.egress.authorize(
@@ -590,9 +618,12 @@ class HTTPFetcher:
         headers: dict[str, str],
     ) -> _KeepAliveOutcome:
         """发**一次**请求（含一次 egress 并发槽）。跳转目标交回给调用方循环。"""
-        parts = urllib.parse.urlsplit(request.url)
+        clean_url, headers = extract_url_credentials(request.url, headers)
+        parts = urllib.parse.urlsplit(clean_url)
         if parts.scheme not in {"http", "https"} or not parts.hostname:
-            raise ValueError(f"仅支持 http/https 的 keep-alive 请求: {request.url}")
+            raise ValueError(
+                f"仅支持 http/https 的 keep-alive 请求: {redact_url_for_storage(request.url)}"
+            )
         scheme = parts.scheme.casefold()
         host = parts.hostname
         port = parts.port or (443 if scheme == "https" else 80)
@@ -619,10 +650,10 @@ class HTTPFetcher:
         #   而 urllib 那条路径由 `HTTPCookieProcessor`（挂在 opener 上）负责。
         #   这在"需要登录"的任务上是致命的：服务端看到的每一条请求都是未登录的，
         #   于是要么抓不到数据、要么被踢回登录页。
-        self._attach_cookies(request.url, send_headers)
+        self._attach_cookies(clean_url, send_headers)
         started = time.perf_counter()
         with self.egress.request(
-            request.url, purpose=self.purpose, headers=headers, capability=self.capability,
+            clean_url, purpose=self.purpose, headers=headers, capability=self.capability,
         ):
             # ★ 2026-11-27 修（CI 上真实红过）：**复用的连接可能已经死了**。
             #
@@ -663,7 +694,7 @@ class HTTPFetcher:
                     if reused and attempt == 0:
                         LOGGER.debug(
                             "keep-alive 复用连接已断（%s），换新连接重试一次: %s",
-                            request.url, type(sys.exc_info()[1]).__name__,
+                            redact_url_for_storage(clean_url), type(sys.exc_info()[1]).__name__,
                         )
                         continue
                     raise
@@ -676,7 +707,7 @@ class HTTPFetcher:
                 response_headers = _flatten_headers(response.headers)
                 # ★ 先把 `Set-Cookie` 收进 jar，再决定后续（含重定向）。
                 #   不做这一步时登录永远建立不起来（服务端发的会话 cookie 每次都被丢）。
-                self._store_response_cookies(request.url, response.headers)
+                self._store_response_cookies(clean_url, response.headers)
                 # ★ 重定向：**读完并丢弃响应体**（这样连接可复用），然后只把目标地址
                 #   交回给调用方循环 —— 不在这里发下一跳，否则会嵌套持有 egress 并发槽。
                 if status in _REDIRECT_STATUSES:
@@ -686,10 +717,10 @@ class HTTPFetcher:
                         self._pool.give_back(key, connection)
                     else:
                         self._pool.discard()
-                    next_url = urllib.parse.urljoin(request.url, location) if location else ""
+                    next_url = urllib.parse.urljoin(clean_url, location) if location else ""
                     return _KeepAliveOutcome(
                         result=FetchResult(
-                            request=request, final_url=request.url, status=status,
+                            request=request, final_url=clean_url, status=status,
                             headers=response_headers, body=b"",
                             elapsed_seconds=time.perf_counter() - started,
                         ),
@@ -708,8 +739,8 @@ class HTTPFetcher:
                     raise ResponseTooLargeError(
                         f"响应超过大小限制: > {human_bytes(max_bytes)}"
                     )
-                self.egress.record_response(len(wire_body), url=request.url)
-                self.egress.record_success(request.url)
+                self.egress.record_response(len(wire_body), url=clean_url)
+                self.egress.record_success(clean_url)
                 body = self._decode_content(
                     wire_body, response_headers.get("content-encoding", ""), max_bytes
                 )
@@ -723,7 +754,7 @@ class HTTPFetcher:
                 return _KeepAliveOutcome(
                     result=FetchResult(
                         request=request,
-                        final_url=request.url,
+                        final_url=clean_url,
                         status=status,
                         headers=response_headers,
                         body=body,
@@ -800,9 +831,10 @@ class HTTPFetcher:
                 **payload_headers,
                 **{str(k): str(v) for k, v in login.get("headers", {}).items()},
             }
-            self.limiter.wait(url)
-            raw = urllib.request.Request(url, data=body, headers=headers, method=method)
-            with self.egress.request(url, purpose="login", headers=headers):
+            clean_url, headers = extract_url_credentials(url, headers)
+            self.limiter.wait(clean_url)
+            raw = urllib.request.Request(clean_url, data=body, headers=headers, method=method)
+            with self.egress.request(clean_url, purpose="login", headers=headers):
                 try:
                     opened = self.opener.open(raw, timeout=float(self.http.get("timeout_seconds", 25)))
                 except urllib.error.HTTPError as exc:
@@ -813,11 +845,11 @@ class HTTPFetcher:
                     raise LoginFailedError.for_status(status) from None
                 with opened as response:
                     response_body = response.read(1024 * 1024)
-                    self.egress.record_response(len(response_body), url=response.geturl())
+                    self.egress.record_response(len(response_body), url=strip_url_userinfo(response.geturl())[0])
                     status = int(getattr(response, "status", 200))
                     if status >= 400:
                         raise LoginFailedError.for_status(status)
-                    self.egress.record_success(response.geturl())
+                    self.egress.record_success(strip_url_userinfo(response.geturl())[0])
             self._login_done = True
             self.cookie_session.save()
 

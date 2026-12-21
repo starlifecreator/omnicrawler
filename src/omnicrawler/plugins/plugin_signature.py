@@ -42,6 +42,39 @@ def _resolve_trust_root(config: AppConfig | None, trust_source: str) -> str:
     return trust_source
 
 
+def resolve_plugin_trust_sources(
+    config: AppConfig | None,
+) -> tuple[str, tuple[str, ...]]:
+    """全路径共用的信任根解析（ISSUE-06）：loader 与 document_facade 同源。
+
+    返回 ``(主信任根, 额外信任根)``，均为已解析的 PEM 文本或路径字符串。
+    无 config 时用应用目录内置信任根（与有 config 但项目根无 configs/
+    时的回退一致），同一插件同一信任状态在 default/config 两条路径
+    必须得到同一结论。
+    """
+    trust_source = ""
+    if config is not None and config.plugin_trust_public_key:
+        trust_source = _resolve_trust_root(config, config.plugin_trust_public_key)
+    if not trust_source:
+        from ..core.runtime_paths import application_dir
+
+        key_path = application_dir() / "configs" / "plugin_trust.pub.pem"
+        if key_path.is_file():
+            # 与有 config 路径同一表示（PEM 文本），结论与表示都不漂移。
+            trust_source = key_path.read_text(encoding="utf-8").strip()
+    extra_trust_sources: tuple[str, ...] = ()
+    if config is not None:
+        plugins_section = config.section("plugins")
+        declared_roots = plugins_section.get("trust_roots", [])
+        if isinstance(declared_roots, list):
+            extra_trust_sources = tuple(
+                _resolve_trust_root(config, str(item))
+                for item in declared_roots
+                if str(item).strip()
+            )
+    return trust_source, extra_trust_sources
+
+
 def _verify_plugin_signature(
     path: Path,
     config: AppConfig | None,
@@ -65,23 +98,8 @@ def _verify_plugin_signature(
     原样执行；未通过时抛 PluginSignatureError。
     """
 
-    trust_source = ""
-    if config is not None and config.plugin_trust_public_key:
-        trust_source = _resolve_trust_root(config, config.plugin_trust_public_key)
-    # plugins.trust_roots（企业私有市场 / 自建根）：逐条解析成 PEM 文本。
-    # ★ 2026-11-29：这个键此前**零读取点** —— 声明了「额外信任根公钥列表」，
-    #   但没有任何代码消费它。解析失败的条目在这里就被跳过并告警，交由
-    #   ``verify_plugin_trust` 只评估能加载的那几条。
-    extra_trust_sources: tuple[str, ...] = ()
-    if config is not None:
-        plugins_section = config.section("plugins")
-        declared_roots = plugins_section.get("trust_roots", [])
-        if isinstance(declared_roots, list):
-            extra_trust_sources = tuple(
-                _resolve_trust_root(config, str(item))
-                for item in declared_roots
-                if str(item).strip()
-            )
+    # 信任根解析全路径共用（ISSUE-06）；plugins.trust_roots 为额外根并集。
+    trust_source, extra_trust_sources = resolve_plugin_trust_sources(config)
     if path.name != "plugin.py":
         # 单文件形态（开发期工具）：仅支持信任根对 <file>.sig 的验签（旧行为）。
         ok, reason = signing.verify_plugin(path, trust_source)

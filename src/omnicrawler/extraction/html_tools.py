@@ -78,25 +78,40 @@ class _MiniParser(HTMLParser):
         self.current.contents.append(data)
 
 
+#: ISSUE-16.2 剖面定位：_match_simple 对每个节点重跑 4 个正则，
+#: 单页提取里 select_nodes(title/h1/结构化元数据) 的全树扫描占大头。
+#: 正则预编译 + 裸标签选择器快速路径（语义等价，只省重复编译与匹配）。
+_ATTR_TOKEN_RE = re.compile(r"\[([\w:-]+)(?:\s*=\s*['\"]?([^'\"\]]+)['\"]?)?\]")
+_ID_TOKEN_RE = re.compile(r"#([\w-]+)")
+_CLASS_TOKEN_RE = re.compile(r"\.([\w-]+)")
+_TAG_TOKEN_RE = re.compile(r"^[A-Za-z][\w-]*|^\*")
+_BARE_TAG_RE = re.compile(r"^[A-Za-z][\w-]*$")
+
+
 def _match_simple(node: MiniNode, token: str) -> bool:
-    attr_match = re.search(r"\[([\w:-]+)(?:\s*=\s*['\"]?([^'\"\]]+)['\"]?)?\]", token)
+    attr_match = _ATTR_TOKEN_RE.search(token)
     if attr_match:
         key, expected = attr_match.group(1).lower(), attr_match.group(2)
         if key not in node.attrs or (expected is not None and node.attrs.get(key) != expected):
             return False
         token = token[:attr_match.start()] + token[attr_match.end():]
-    id_match = re.search(r"#([\w-]+)", token)
+    id_match = _ID_TOKEN_RE.search(token)
     if id_match and node.attrs.get("id") != id_match.group(1):
         return False
-    classes = re.findall(r"\.([\w-]+)", token)
+    classes = _CLASS_TOKEN_RE.findall(token)
     node_classes = set(node.attrs.get("class", "").split())
     if any(item not in node_classes for item in classes):
         return False
-    tag = re.match(r"^[A-Za-z][\w-]*|^\*", token)
+    tag = _TAG_TOKEN_RE.match(token)
     return not tag or tag.group(0) == "*" or node.tag == tag.group(0).lower()
 
 
 def _mini_select(context: MiniNode, selector: str) -> list[MiniNode]:
+    # 裸标签（如 title/h1/main）快速路径：只比标签名，不跑选择器正则。
+    bare = selector.strip()
+    if _BARE_TAG_RE.match(bare):
+        wanted = bare.casefold()
+        return [node for node in context.iter_descendants() if node.tag == wanted]
     results: list[MiniNode] = []
     for group in selector.split(","):
         tokens = [part for part in re.split(r"\s+|\s*>\s*", group.strip()) if part]
@@ -243,6 +258,107 @@ def node_text(node: Any) -> str:
     if hasattr(node, "get_text"):
         return str(node.get_text(" ", strip=True))
     return str(node)
+
+
+#: ISSUE-16.3：正文提取的 boilerplate 子树（导航/页脚/侧栏/表单/脚本）。
+#: 只用于「无字段规则的整页正文」默认路径；用户显式 selector 不受影响。
+_BOILERPLATE_TAGS = frozenset({
+    "nav", "header", "footer", "aside", "form", "script", "style",
+    "noscript", "svg", "button", "select", "textarea", "input", "iframe",
+})
+_BOILERPLATE_ROLES = frozenset({
+    "navigation", "banner", "contentinfo", "complementary", "search",
+})
+_BOILERPLATE_TOKENS = frozenset({
+    "nav", "navbar", "navigation", "menu", "sidebar", "footer", "header",
+    "breadcrumb", "breadcrumbs", "cookie", "popup", "toolbar",
+    "pagination", "social", "share", "related", "advert", "ads", "promo",
+    "banner", "masthead", "colophon",
+})
+#: 这些标签即使 class 含 boilerplate 词也不整段丢弃（如 article-header 含标题）。
+_BOILERPLATE_CLASS_EXEMPT_TAGS = frozenset({
+    "main", "article", "h1", "h2", "h3", "h4", "h5", "h6", "p",
+})
+
+
+def _is_boilerplate(tag: str, attrs: dict[str, Any]) -> bool:
+    if tag in _BOILERPLATE_TAGS:
+        return True
+    role = str(attrs.get("role") or "").strip().casefold()
+    if role in _BOILERPLATE_ROLES:
+        return True
+    if tag in _BOILERPLATE_CLASS_EXEMPT_TAGS:
+        return False
+    raw_class = attrs.get("class") or ""
+    if isinstance(raw_class, (list, tuple)):
+        raw_class = " ".join(str(item) for item in raw_class)
+    tokens = set(re.split(r"[^a-z0-9]+", f"{raw_class} {attrs.get('id') or ''}".casefold()))
+    return bool(tokens & _BOILERPLATE_TOKENS)
+
+
+def _cleaned_text(node: Any) -> str:
+    """遍历子树收集文本，跳过 boilerplate 子树（不改树，共享解析安全）。"""
+    parts: list[str] = []
+
+    def walk(current: Any) -> None:
+        if isinstance(current, MiniNode):
+            if _is_boilerplate(current.tag, current.attrs):
+                return
+            parts.extend(current.parts)
+            for child in current.children:
+                walk(child)
+            return
+        name = getattr(current, "name", None)
+        if name is None:
+            text = str(current).strip()
+            if text:
+                parts.append(text)
+            return
+        if _is_boilerplate(str(name).casefold(), dict(getattr(current, "attrs", {}) or {})):
+            return
+        for child in getattr(current, "children", []) or []:
+            walk(child)
+
+    walk(node)
+    return re.sub(r"\s+", " ", html.unescape(" ".join(parts))).strip()
+
+
+def _find_descendants(node: Any, tag: str) -> list[Any]:
+    found: list[Any] = []
+
+    def walk(current: Any) -> None:
+        if isinstance(current, MiniNode):
+            if current.tag == tag:
+                found.append(current)
+            for child in current.children:
+                walk(child)
+            return
+        if getattr(current, "name", None) == tag:
+            found.append(current)
+        for child in getattr(current, "children", []) or []:
+            walk(child)
+
+    walk(node)
+    return found
+
+
+def main_text(node: Any) -> str:
+    """整页正文：优先 ``<main>``，其次单个 ``<article>``，否则全页去 boilerplate。
+
+    清洗后过短（异常页面结构）时回退原文，宁可带噪音也不丢正文。
+    """
+    whole = _cleaned_text(node)
+    for tag in ("main", "article"):
+        candidates = _find_descendants(node, tag)
+        if len(candidates) != 1:
+            continue
+        scoped = _cleaned_text(candidates[0])
+        if len(scoped) >= 100 and len(scoped) >= len(whole) * 0.4:
+            return scoped
+    if len(whole) >= 20:
+        return whole
+    raw = node_text(node)
+    return raw if len(raw) > len(whole) else whole
 
 
 def node_attr(node: Any, name: str) -> str | None:

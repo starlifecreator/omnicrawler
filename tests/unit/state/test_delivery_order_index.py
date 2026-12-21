@@ -70,14 +70,14 @@ def test_first_preview_page_uses_ordered_index_without_scanning_the_run(tmp_path
     assert 0 < large <= 2 * small, work  # No linear growth for the same page and lookahead.
 
 
-def test_v2_delivery_stays_read_only_until_writer_adds_the_index_once(tmp_path):
+def test_current_delivery_stays_read_only_until_writer_adds_the_index_once(tmp_path):
     path = tmp_path / "state.sqlite"
     run = _seed(path)
     index_info = "PRAGMA index_info(idx_records_delivery_order)"
     history = "SELECT version, applied_at, backup_name FROM schema_migrations ORDER BY version"
     with closing(sqlite3.connect(path)) as writer:
         writer.execute("DROP INDEX IF EXISTS idx_records_delivery_order")
-        assert writer.execute("PRAGMA user_version").fetchone() == (2,)
+        assert writer.execute("PRAGMA user_version").fetchone() == (3,)
         original_history = writer.execute(history).fetchall()
         writer.execute("BEGIN IMMEDIATE")
         page = delivery_bundle.preview_bundle(path, run, _VIEW, offset=1)
@@ -88,7 +88,7 @@ def test_v2_delivery_stays_read_only_until_writer_adds_the_index_once(tmp_path):
         with ZipFile(target) as archive:
             delivered = [json.loads(row) for row in archive.read("records.jsonl").splitlines()]
         assert delivered == [{"id": "a"}, {"id": "b"}, {"id": "0-later"}]
-        assert not writer.execute(index_info).fetchall()  # Neither reader upgraded the old v2 file.
+        assert not writer.execute(index_info).fetchall()  # Neither reader upgraded the current file.
         writer.rollback()
 
     with StateStore(path) as state:
@@ -96,7 +96,7 @@ def test_v2_delivery_stays_read_only_until_writer_adds_the_index_once(tmp_path):
         schema_cookie = state.conn.execute("PRAGMA schema_version").fetchone()[0]
     with StateStore(path) as state:
         assert state.conn.execute("PRAGMA schema_version").fetchone()[0] == schema_cookie
-        assert state.conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert state.conn.execute("PRAGMA user_version").fetchone()[0] == 3
         assert [tuple(row) for row in state.conn.execute(history)] == original_history
     assert delivery_bundle.preview_bundle(path, run, _VIEW)["rows"] == delivered
-    assert not list(tmp_path.glob(".state.sqlite.pre-v2-*.sqlite"))
+    assert not list(tmp_path.glob(".state.sqlite.pre-v*.sqlite"))

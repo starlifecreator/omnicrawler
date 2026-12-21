@@ -375,6 +375,8 @@ DEFAULTS: dict[str, Any] = {
     },
     "plugins": {
         "workspace_paths": [],
+        # fail_open：旧版附加导出器失败继续策略。插件加载失败一律隔离禁用
+        # 单个插件（ISSUE-05），不由本键决定，也绝不把安全拒绝降级为放行。
         "paths": ["plugins/", "plugins_installed/"], "allow_external_paths": False, "fail_open": False,
         "hook_fail_open": False, "hook_options": {},
         # 旧版全局权限池仅用于单插件迁移兼容；新授权必须绑定插件与载荷哈希。

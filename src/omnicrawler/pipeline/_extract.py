@@ -20,6 +20,7 @@ from ..extraction.topic_filter import evaluate_topic, filter_records
 from ..plugins.plugin_runtime import transform_record
 from ..quality.data_intelligence import enrich_records
 from ..quality.quality import assess_records
+from ..security.redaction import redact_exception_text, redact_url_for_storage
 from ._mixin_base import _PipelineBase
 from .record_ingress import accept_main_records
 
@@ -211,6 +212,34 @@ class _PipelineExtract(_PipelineBase):
             self.state.save_record_observation(run_id, result, [])
             return
 
+        if processor_name == "pdf":
+            # ISSUE-06：PDF 先落附件（文档工作台阶段的输入），再由宿主内置
+            # 处理器把文本送进主记录流；不再只落附件、零记录报 succeeded。
+            path = self._save_artifact(result)
+            self.state.save_artifact(run_id, result, path)
+            pdf_settings = self.config.section("processors").get("pdf", {})
+            if pdf_settings.get("enabled") and pdf_settings.get("main_records", "none") != "none":
+                # 已启用工作台主记录投影：由 PDF 阶段交付，避免双份主记录；
+                # 投影失败时 _run 已把终态降 partial 并记错误。
+                self.state.save_record_observation(run_id, result, [])
+                return
+            mode_setting = str(self.config.section("extract").get("mode", "auto")).lower()
+            if mode_setting not in ("auto", "pdf"):
+                from ..extraction.pdf_processor import ENSURE_PDF_COMMAND
+
+                warning = (
+                    f"PDF 已抓到但 extract.mode={mode_setting} 不是 auto/pdf，主记录零交付"
+                    f"（{result.final_url}）；下一步：把 extract.mode 改为 auto，"
+                    f"或运行 {ENSURE_PDF_COMMAND} 启用工作台主记录"
+                )
+                self._run_warnings.append(warning)
+                self.state.add_error(
+                    run_id, result.request, "pdf",
+                    ValueError(warning), retryable=False,
+                )
+                LOGGER.warning("%s", warning)
+                return
+
         if not changed and self.config.section("incremental").get("skip_unchanged", True):
             # 未变化只表示无需重复提取，不表示无需重建发现链。游标 API 的派生
             # 请求会在新周期清理；若在这里提前返回，种子未变化时后续页永远不再
@@ -270,7 +299,31 @@ class _PipelineExtract(_PipelineBase):
                         outcome = ProcessResult(records=batch.records)
                         summary.update(producer=selection[0], dataset=selection[1], batch_version=1)
                     summary["records"] = len(outcome.records)
+                    notice = getattr(outcome, "delivery_notice", None)
+                    if isinstance(notice, dict) and notice:
+                        summary["delivery_notice"] = notice
+                        notices = getattr(self, "_delivery_notices", None)
+                        if isinstance(notices, list):
+                            entry = {**notice, "url": result.final_url}
+                            # 同类明示只留首例 + 计数，避免整站整页交付刷爆 summary。
+                            for existing in notices:
+                                if existing.get("code") == entry.get("code"):
+                                    existing["count"] = int(existing.get("count", 1)) + 1
+                                    break
+                            else:
+                                notices.append({**entry, "count": 1})
                     confirmed_empty = getattr(outcome, "confirmed_empty", False) is True and not outcome.records
+                    if confirmed_empty:
+                        notices = getattr(self, "_delivery_notices", None)
+                        if isinstance(notices, list) and not any(
+                            item.get("code") == "confirmed_empty" for item in notices
+                        ):
+                            notices.append({
+                                "code": "confirmed_empty", "kind": "collection",
+                                "message": "页面明确声明列表为空，已确认无内容（不是抓取失败）。",
+                                "action": "无需处理；如预期有内容，请确认种子 URL 与筛选条件。",
+                                "url": result.final_url, "count": 1,
+                            })
                     diagnostic = getattr(outcome, "extraction_diagnostic", None)
                     if confirmed_empty:
                         summary["collection_state"] = "confirmed_empty"
@@ -452,7 +505,25 @@ class _PipelineExtract(_PipelineBase):
                         self.state.save_checkpoint(run_id, "plugin_batch_delivery", "required",
                                                    {"reason": reason}, status="failed")
                     raise ExtractionError(f"插件记录批次未交付：{reason}") from None
-                raise ExtractionError(f"{type(exc).__name__}: {exc}") from exc
+                elif processor_name == "pdf" and not parser_name and not extractor_name:
+                    # ISSUE-06：抓到 PDF 但零记录——按未装/未信任/解析失败等
+                    # 类别记 warning + 错误记录，终态降 partial_success，
+                    # 其余种子继续；不保存空 observation，续跑会重试提取。
+                    from ..extraction.pdf_processor import classify_pdf_failure
+
+                    category, action = classify_pdf_failure(exc)
+                    warning = (
+                        f"PDF 零记录（{category}）: {redact_url_for_storage(result.final_url)}——{redact_exception_text(str(exc))}；下一步：{action}"
+                    )
+                    self._run_warnings.append(warning)
+                    self.state.add_error(run_id, result.request, "pdf", exc, retryable=False)
+                    LOGGER.warning("%s", warning)
+                    self._emit(
+                        "after_extract", run_id=run_id, result=result,
+                        records=[], count=0, processor="pdf",
+                    )
+                else:
+                    raise ExtractionError(f"{type(exc).__name__}: {exc}") from exc
 
         # === Stage: Discover ===
         self._discover_checked(run_id, result, maximum_depth, discover=discover)
@@ -518,7 +589,11 @@ class _PipelineExtract(_PipelineBase):
                 )
                 if not allowed:
                     decision = "scope_rejected"
-                elif depth_limited:
+                elif depth_limited and not (
+                    child.meta.get("_priority_next") or child.meta.get("_api_pagination_generated")
+                ):
+                    # 分页续页是同一列表的延续：受页数/请求预算约束，
+                    # 不受 max_depth 截断（否则 cursor/下一页链第 3 页就断）。
                     decision, reason = "depth_limit", "crawl.max_depth"
                 elif self.config.source_kind == "focused" and strict_prefilter and child.kind == "page" and child.priority <= 0:
                     decision, reason = "topic_prefilter", "selection.topic.strict_link_prefilter"

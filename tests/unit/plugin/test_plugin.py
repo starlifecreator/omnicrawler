@@ -27,9 +27,13 @@ class PluginTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with self.assertRaises(PermissionError):
-                build_registry(load_config(config_path))
+            # ISSUE-05：权限未批的插件被隔离禁用（不执行、不放行），
+            # 不再拖垮整跑；隔离原因进台账。
+            registry = build_registry(load_config(config_path))
             self.assertFalse(marker.exists())
+            isolated = registry.isolated_plugins()
+            self.assertEqual(len(isolated), 1)
+            self.assertEqual(isolated[0]["category"], "permission_denied")
 
     def test_extended_plugin_contract_and_hooks(self):
         registry = Registry()

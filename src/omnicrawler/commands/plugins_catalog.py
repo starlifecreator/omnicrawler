@@ -190,3 +190,119 @@ def catalogs_remove(*, config_path: str, url: str) -> tuple[dict[str, Any], int]
         "status": "ok",
         "detail": f"已移除索引 {url}{note_scope}" + (f"；{note}" if note else ""),
     }, 0
+
+
+#: PDF 工作台插件 id（与 services.document_facade 同名）。
+PDF_PLUGIN_ID = "document-workbench"
+
+
+def ensure_pdf(*, config_path: str) -> tuple[dict[str, Any], int]:
+    """一键补齐 PDF 工作台：装插件 + 启用 + 验信任（ISSUE-06）。
+
+    此前 PDF 交付链断在三处：推荐组合不含工作台、装了未启用、
+    信任判定两条路径不一致，用户没有一条可执行路径。本命令把三步
+    收成一条：已装则只验信任并补启用配置；未装则从配置的市场源
+    下载并验签安装（fail-closed，安全拒绝不放行），再写回启用配置
+    并以 facade 同一判据复核可用。宿主内置 PDF 文本提取不依赖本命令。
+    """
+    config_file = _config_path(config_path)
+    config = load_config(str(config_file))
+    from ..services import document_facade
+
+    with document_facade.document_project(config):
+        installed = bool(document_facade.document_capability().get("plugin_installed"))
+    if not installed:
+        # 已装但未在 enabled_market_plugins 白名单里时，facade 按「未启用」
+        # 报告不可见——ensure 的职责正是补启用，不能因此重复下载。
+        installed = (
+            config.root / "plugins_installed" / PDF_PLUGIN_ID / "plugin.py"
+        ).is_file()
+
+    installed_path = ""
+    if not installed:
+        from ..plugins.market_client import download_and_verify
+        from ..plugins.plugin_signature import resolve_plugin_trust_sources
+
+        trust_source, _extra = resolve_plugin_trust_sources(config)
+        if not trust_source:
+            return {
+                "status": "failed", "category": "pdf_plugin_untrusted",
+                "detail": "未找到插件信任根，拒绝安装（fail-closed）；请确认应用内置 configs/plugin_trust.pub.pem 完整",
+            }, 1
+        catalog_url = config.plugin_catalog_url
+        if not catalog_url:
+            return {
+                "status": "failed", "category": "pdf_plugin_not_installed",
+                "detail": "未配置 plugins.catalog_url，无法安装 document-workbench",
+            }, 1
+        egress = None
+        if catalog_url.startswith(("http://", "https://")):
+            from ..security.egress import EgressBroker
+
+            egress = EgressBroker(config)
+        try:
+            path = download_and_verify(
+                PDF_PLUGIN_ID, catalog_url,
+                config.root / "plugins_installed", trust_source, egress=egress,
+            )
+        except Exception as exc:  # noqa: BLE001 - 安装失败分类回报，不抛栈
+            from ..extraction.pdf_processor import classify_pdf_failure
+
+            category, action = classify_pdf_failure(exc)
+            return {
+                "status": "failed", "category": category,
+                "detail": f"document-workbench 安装失败：{exc}；下一步：{action}",
+            }, 1
+        installed_path = str(path)
+
+    # 写回启用配置：只补缺失项，不覆盖用户已有选择；
+    # enabled_market_plugins 是白名单，未配置时保持「已安装即启用」，
+    # 绝不写成只含本插件而误停其他市场插件。
+    raw = _load_raw(config_file)
+    changes: list[str] = []
+    plugins = raw.setdefault("plugins", {})
+    if not isinstance(plugins, dict):
+        return {"status": "failed", "detail": "plugins 段不是映射，拒绝改写"}, 2
+    enabled = plugins.get("enabled_market_plugins")
+    if isinstance(enabled, list) and PDF_PLUGIN_ID not in enabled:
+        enabled.append(PDF_PLUGIN_ID)
+        changes.append("plugins.enabled_market_plugins += document-workbench")
+    paths = plugins.get("paths")
+    if isinstance(paths, list) and not any(
+        str(item).rstrip("/\\") == "plugins_installed" for item in paths
+    ):
+        paths.append("plugins_installed/")
+        changes.append("plugins.paths += plugins_installed/")
+    processors = raw.setdefault("processors", {})
+    if isinstance(processors, dict):
+        pdf = processors.setdefault("pdf", {})
+        if isinstance(pdf, dict):
+            if not pdf.get("enabled"):
+                pdf["enabled"] = True
+                changes.append("processors.pdf.enabled = true")
+            if str(pdf.get("main_records") or "none") == "none":
+                pdf["main_records"] = "pages"
+                changes.append("processors.pdf.main_records = pages")
+    note = _save_raw(config_file, raw) if changes else ""
+
+    # 以 facade 同一判据复核：装了但未信任不得报成功。
+    reloaded = load_config(str(config_file))
+    try:
+        with document_facade.document_project(reloaded):
+            document_facade.require_document("pdf.ensure")
+    except Exception as exc:  # noqa: BLE001
+        from ..extraction.pdf_processor import classify_pdf_failure
+
+        category, action = classify_pdf_failure(exc)
+        return {
+            "status": "failed", "category": category,
+            "detail": f"document-workbench 已安装但未通过信任校验：{exc}；下一步：{action}",
+            "installed_path": installed_path, "config_changes": changes,
+        }, 1
+    return {
+        "status": "ok", "category": "ready",
+        "detail": "PDF 工作台已就绪（已安装、已启用、信任校验通过）；"
+                  "PDF 文本也可由宿主内置提取直接进主记录",
+        "installed_path": installed_path, "config_changes": changes,
+        **({"note": note} if note else {}),
+    }, 0

@@ -75,12 +75,12 @@ def test_version_one_upgrade_preserves_observations_and_backup(tmp_path):
         observe(store, 100, notification=None)
         store.conn.execute("DROP TABLE target_deliveries")
         store.conn.execute("DROP TABLE deliveries")
-        store.conn.execute("DELETE FROM schema_migrations WHERE version=2")
+        store.conn.execute("DELETE FROM schema_migrations WHERE version IN (2, 3)")
         store.conn.execute("PRAGMA user_version=1")
         store.conn.commit()
     with StateStore(path) as store:
-        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 2
-        backup = store.conn.execute("SELECT backup_name FROM schema_migrations WHERE version=2").fetchone()[0]
+        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        backup = store.conn.execute("SELECT backup_name FROM schema_migrations WHERE version=3").fetchone()[0]
         observe(store, 80)
         assert len(store.rows("SELECT * FROM target_deliveries")) == 1
     with closing(sqlite3.connect(tmp_path / backup)) as old:

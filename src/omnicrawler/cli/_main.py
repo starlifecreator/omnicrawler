@@ -511,8 +511,10 @@ def main(argv: list[str] | None = None) -> None:
         if debug:
             import traceback
 
-            print(f"错误: {type(exc).__name__}: {exc}", file=sys.stderr)
-            traceback.print_exc(file=sys.stderr)
+            from ..security.redaction import redact_exception_text
+
+            print(f"错误: {_format_cli_error(exc, debug=True)}", file=sys.stderr)
+            print(redact_exception_text(traceback.format_exc()), file=sys.stderr)
         else:
             print(f"错误: {_format_cli_error(exc)}", file=sys.stderr)
         _print_error_hint(exc)
@@ -576,14 +578,12 @@ def _print_welcome() -> None:
 def _format_cli_error(exc: Exception, *, debug: bool = False) -> str:
     """A-P3-8：CLI 错误出口消息格式化。
 
-    非调试模式经 :func:`redact_value` 脱敏管道，URL 内嵌凭据不外泄；
-    调试模式才保留原始异常类型与消息（堆栈由调用方在 ``main`` 内打印）。
+    一律经统一脱敏层：调试模式保留堆栈形状，但凭据（裸 user:pass@host、
+    token=…、凭据头）在任何模式下都不回显到终端/日志。
     """
-    if debug:
-        return f"{type(exc).__name__}: {exc}"
-    from ..security.redaction import redact_value
+    from ..security.redaction import redact_exception_text
 
-    return f"{type(exc).__name__}: {redact_value(str(exc))}"
+    return f"{type(exc).__name__}: {redact_exception_text(str(exc))}"
 
 
 def _print_error_hint(exc: Exception) -> None:

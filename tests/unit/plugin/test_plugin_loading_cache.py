@@ -15,7 +15,7 @@ def test_plugin_module_cache_avoids_recompile(tmp_path: Path, monkeypatch) -> No
     plugin_dir.mkdir()
     plugin = plugin_dir / "site.py"
     plugin.write_text(
-        "PLUGIN_METADATA = {'name': 'Cache Test', 'version': '1.0.0', "
+        "PLUGIN_METADATA = {'name': 'cache_test', 'version': '1.0.0', "
         "'permissions': (), 'plugin_types': ('processor',), 'execution_mode': 'in_process', "
         "'required_capabilities': {}, 'state_schema_version': 1}\n"
         "def register(registry):\n"
@@ -26,6 +26,8 @@ def test_plugin_module_cache_avoids_recompile(tmp_path: Path, monkeypatch) -> No
     config_path.write_text(
         f"project: {{name: pc, workspace: '{tmp_path / 'work'}'}}\n"
         "source: {kind: static_html, seeds: [https://example.org/]}\n"
+        # ISSUE-16.1：未引用插件跳过加载；显式引用 processor 才进入加载路径。
+        "extract: {mode: html, processor: cache_test}\n"
         f"plugins: {{paths: ['{plugin.as_posix()}'], fail_open: false, signature_policy: developer}}\n",
         encoding="utf-8",
     )

@@ -72,6 +72,43 @@ _SAMPLE_LIMIT = 500
 
 _MONEY_SCALE = {"万元": 4, "万": 4, "亿元": 8, "亿": 8}
 
+# ISSUE-11：符号/代码 → ISO 4217。映射明示于此，不从金额数值反推币种；
+# ``$``/``¥`` 本身有地区歧义，按本产品既有词表取 USD/CNY，原始标价仍由
+# ``*_raw`` 字段保留，用户可据此复核。带地区前缀的 $ 变体优先于裸 ``$``。
+_CURRENCY_ISO = {
+    "£": "GBP", "€": "EUR", "$": "USD", "US$": "USD", "HK$": "HKD",
+    "A$": "AUD", "C$": "CAD", "NZ$": "NZD", "S$": "SGD", "R$": "BRL",
+    "¥": "CNY", "￥": "CNY", "₩": "KRW", "₹": "INR", "₽": "RUB",
+    "元": "CNY", "块": "CNY", "RMB": "CNY",
+}
+
+
+def currency_iso(token: str | None) -> str | None:
+    """把金额文本里的货币符号/代码映射为 ISO 代码；无法判定时返回 None。"""
+    if not token:
+        return None
+    text = token.strip()
+    if text in _CURRENCY_ISO:
+        return _CURRENCY_ISO[text]
+    upper = text.upper()
+    if upper in _CURRENCY_ISO:
+        return _CURRENCY_ISO[upper]
+    # 三字母代码本身即 ISO 代码（USD/EUR/GBP/…，见 _CURRENCY_TOKEN）
+    if re.fullmatch(r"[A-Z]{3}", upper):
+        return upper
+    return None
+
+
+def parse_money_currency(value: Any) -> str | None:
+    """从金额文本提取 ISO 币种（如 ``£51.77`` → ``GBP``）；无标识返回 None。"""
+    if not isinstance(value, str):
+        return None
+    match = _MONEY_RE.match(_normalize_ws(value))
+    if not match:
+        return None
+    symbol, _digits, unit = match.groups()
+    return currency_iso(symbol) or currency_iso(unit)
+
 
 # ── 策略与结果数据结构 ──────────────────────────────────────────
 
@@ -474,6 +511,31 @@ def normalize_cell(
     return NormalizeCell(value=raw)
 
 
+def _currency_sibling(field_name: str, declared: set[str], data: dict[str, Any]) -> str | None:
+    """ISSUE-11：金额字段的币种应落到哪个字段。
+
+    只填「已声明但为空」的币种字段（``price``+``currency``、
+    ``price_amount``+``price_currency``），或 ``*_amount`` 命名自带的
+    配对字段；未声明币种字段时不无中生有地新增列（保留既有
+    「不猜币种」契约），已有非空币种永不覆盖。
+    """
+    candidates: list[str] = []
+    if field_name.endswith("_amount"):
+        candidates.append(field_name[: -len("_amount")] + "_currency")
+    candidates.append(f"{field_name}_currency")
+    if field_name in {"price", "amount", "old_price"}:
+        candidates.append("currency")
+    for candidate in dict.fromkeys(candidates):
+        if candidate == field_name:
+            continue
+        current = data.get(candidate)
+        if current not in (None, ""):
+            continue
+        if candidate in declared or candidate in data or field_name.endswith("_amount"):
+            return candidate
+    return None
+
+
 # ── 记录级入口 ───────────────────────────────────────────────
 
 
@@ -602,6 +664,21 @@ def normalize_records(
                 observed, profile.kind, policy,
                 require_uniform=profile.uniform,
             )
+            # ISSUE-11：金额规范化剥掉符号时，把币种拆到配对字段，
+            # 否则 price_amount 有数、price_currency 永远为空。
+            if profile.kind == "money" and policy.l2_enabled:
+                iso = parse_money_currency(data[field_name])
+                sibling = _currency_sibling(field_name, scope, data) if iso else None
+                if iso and sibling:
+                    data[sibling] = iso
+                    evidence = getattr(record, "evidence", None)
+                    if isinstance(evidence, dict):
+                        normalized_evidence = evidence.setdefault("_normalization", {})
+                        if isinstance(normalized_evidence, dict):
+                            normalized_evidence[sibling] = {
+                                "original": data[field_name],
+                                "rule": f"币种拆分（{field_name} → {sibling}={iso}）",
+                            }
             if cell.changed:
                 if inferred and isinstance(observed, str):
                     money = _MONEY_RE.fullmatch(_normalize_ws(observed))

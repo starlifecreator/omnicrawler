@@ -86,5 +86,8 @@ def test_configured_registry_still_admits_only_expected_signed_payload(tmp_path)
         registry.register_fetcher("browser", lambda: None)
     entry = tmp_path / "plugins_installed" / "fixture" / "plugin.py"
     entry.write_text(entry.read_text(encoding="utf8") + "# now different bytes\n", encoding="utf8")
-    with pytest.raises(PermissionError, match="签名|验签"):
-        build_registry(cfg)
+    # ISSUE-05：篡改后验签失败的插件被隔离禁用（不放行、不拖垮整跑）。
+    registry = build_registry(cfg)
+    assert "fixture" not in registry.sources
+    isolated = registry.isolated_plugins()
+    assert isolated and isolated[0]["category"] == "unsigned_or_bad_signature"

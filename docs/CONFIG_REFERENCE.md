@@ -215,6 +215,9 @@ JSON 字段使用 `selector` 或 `path` 与 `type: jsonpath`。质量属性可�
 - `cross_field`：`equals/not_equals/gt/gte/lt/lte`。
 - `duplicate_key` 与 `anomaly`（字段、z-score、最小样本）。
 
+JSONPath 支持的语法：`$` 根、`.key` / `['key']` 键（键名含 `.`、`[`、`]` 时必须用引号）、`[n]` 索引、`[*]` 展开、`[start:end[:step]]` 切片（步长不能为 0）。
+不支持的写法一律在配置校验阶段报错：递归 `..`、过滤 `[?(...)]`、负索引 `[-1]`、路径首尾空白、非 ASCII 数字。
+
 ## transformers
 
 ```yaml
@@ -446,6 +449,10 @@ plugins:
 宿主渲染，本地 HTML 使用受限渲染结果。无需插件时也可从“设置 → 工作台背景”选择本地媒体；
 未启用背景时不会创建播放器或启动浏览器。
 路径默认必须位于项目目录。生命周期事件包括 `before_run/before_fetch/after_fetch/after_extract/before_export/after_export/after_run/on_error/before_reprocess/after_reprocess`。
+
+单个插件加载、验签或依赖失败时，只隔离禁用该插件（半成品注册回滚），其余插件与无关种子继续并交付；整跑终态为 `partial_success`，摘要 `isolated_plugins`/`warnings` 列明类别（未签名、创作者未信任、路径外、依赖不可用、权限未批）与下一步。安全拒绝不降级为放行：被隔离的插件不会被加载。`plugins.fail_open` 只保留旧版附加导出器失败继续语义，不决定插件加载隔离。
+
+PDF 文字层提取由宿主内置（`extract.mode: auto` 时 PDF 响应文本直接进主记录流，同时落附件）；完整工作台（表格/OCR/五表）仍是可选插件。抓到 PDF 但零记录（未装工作台、未信任、解析失败、无文字层、依赖缺失）时终态不得为 `succeeded`，摘要 `warnings` 按类别明示。一键补齐工作台：`omnicrawler plugins ensure-pdf --config <任务配置>`（装 `document-workbench` + 启用 + 验信任，并启用 `processors.pdf` 主记录投影）。
 
 ## self_update（应用自更新）
 
@@ -734,7 +741,10 @@ browser:
 ```yaml
 crawl:
   allow_write_patterns: []
-  max_requests: null（不限额）
+  # max_pages = 成功交付页目标；max_requests = 含失败的总请求上限（单列预算）。
+  # 缺省 max_requests = max_pages + min(20, max(2, max_pages//2))；
+  # 显式设置须 ≥1。实际尝试/失败数见 pipeline_summary.json 的 budget 段。
+  max_requests: null（用缺省公式）
   wait_timeout_seconds: null（用默认等待策略）
   per_domain_concurrency: 0      # 单域并发上限；0 = 不设上限（按全局并发）
   drain_timeout_seconds: 30      # 收尾阶段等待在途任务的上限，超时退回 pending 不记失败

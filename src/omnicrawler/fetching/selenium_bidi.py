@@ -99,8 +99,14 @@ class SeleniumBiDiAdapter(SeleniumAdapter):
 
     def read_document(self, timeout: float = 60) -> tuple[str, bytes]:
         def snapshot(_driver):
+            # ISSUE-13：同源 iframe 正文并入主文档（跨源框架浏览器禁止
+            # 读取，跳过；Playwright 路径可读跨源框架）。
             values = json.loads(self._read_string(
-                "JSON.stringify([location.href, document.documentElement.outerHTML, document.readyState])",
+                "JSON.stringify([location.href, (()=>{let html=document.documentElement.outerHTML;"
+                "const sections=[];for(const f of document.querySelectorAll('iframe')){"
+                "try{const d=f.contentDocument;if(d&&d.body&&d.body.innerText.trim())"
+                "sections.push('<section data-omnicrawler-iframe-src=\"'+(f.src||'').replace(/\"/g,'&quot;')+'\">'+d.body.innerHTML+'</section>');}catch(e){}}"
+                "return sections.length?html.replace('</body>',sections.join('')+'</body>'):html;})(), document.readyState])",
             ))
             if not isinstance(values, list) or len(values) != 3 or not all(isinstance(value, str) for value in values):
                 raise RuntimeError("BiDi document read returned invalid URL/content")

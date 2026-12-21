@@ -184,6 +184,17 @@ def _run_wizard(args: argparse.Namespace) -> None:
 @_register("plugins")
 def _run_plugins(args: argparse.Namespace) -> None:
     command = getattr(args, "plugins_command", None)
+    if command == "ensure-pdf":
+        # ISSUE-06 一键补齐：装 document-workbench + 启用 + 验信任。
+        from ..commands.plugins_catalog import ensure_pdf
+
+        config_path = getattr(args, "config", None)
+        if not config_path:
+            print("需要 --config/-c 指定配置文件")
+            raise SystemExit(2) from command_exit(reason="config_invalid")
+        payload, code = ensure_pdf(config_path=config_path)
+        _json(payload)
+        raise SystemExit(code)
     if command == "catalogs":
         # #77 Phase 1：多索引的增删查（每源独立验签；写回会重排 YAML，命令内会明示）
         from ..commands.plugins_catalog import (
@@ -240,7 +251,9 @@ def _run_plugins(args: argparse.Namespace) -> None:
                 output_dir, plugin_id, display_name=display_name
             )
         except (ValueError, FileExistsError) as exc:
-            _json({"ok": False, "error": str(exc)})
+            from ..security.redaction import redact_exception_text
+
+            _json({"ok": False, "error": redact_exception_text(str(exc))})
             raise SystemExit(2) from command_exit(reason="config_invalid")
         _json({
             "ok": True,
@@ -995,7 +1008,14 @@ def _run_control(args: argparse.Namespace) -> None:
 @_register("security-report")
 def _run_security_report(args: argparse.Namespace) -> None:
     load_config(args.config)
-    _json(cmd_security.execute(args.config))
+    verify_audit = bool(getattr(args, "verify_audit", False))
+    result = cmd_security.execute(args.config, verify_audit=verify_audit)
+    _json(result)
+    if verify_audit and not result["audit_integrity"]["ok"]:
+        raise SystemExit(1) from command_exit(
+            reason="runtime_integrity",
+            suggestion="egress 审计哈希链校验未通过：按输出中 broken 的文件/行号定位篡改或旧格式段",
+        )
 
 
 @_register("worker")
