@@ -46,6 +46,21 @@ from .plugin_trust_prompt import TrustPrompter
 
 LOGGER = logging.getLogger(__name__)
 
+
+class PluginDependencyConflict(RuntimeError):
+    """单个插件的声明依赖无法提供（缺失/版本冲突/逃逸）。
+
+    与签名、权限、逃逸原语等安全拒绝不同：依赖冲突只说明**这个插件**
+    在当前环境跑不起来，不构成整轮运行的失败。加载循环捕获后只禁用
+    该插件并在台账标注插件名与冲突原因，其余插件与任务照常。
+    安全类拒绝仍按 fail_open 配置决定是否穿透，不在此降级。
+    """
+
+    def __init__(self, plugin_id: str, reason: str) -> None:
+        self.plugin_id = plugin_id
+        self.reason = reason
+        super().__init__(f"插件 {plugin_id} 已单独禁用（依赖冲突）：{reason}")
+
 # S2.5.41：插件模块加载缓存——同一文件（mtime 未变）只 exec_module 一次，
 # 多 Pipeline 不再重复编译执行插件代码。键 = (路径, mtime_ns)。
 #
@@ -216,6 +231,14 @@ def load_local_plugins(
                 config,
                 egress,
             )
+        except PluginDependencyConflict as exc:
+            # 降级隔离：依赖冲突只停掉该插件本身，不拖垮整轮。
+            # 台账标注插件名与冲突原因，结果 describe()/GUI 可见。
+            registry.record_error(
+                str(value), str(exc),
+                level="disabled", plugin_id=exc.plugin_id, reason=exc.reason,
+            )
+            LOGGER.warning("%s（其余插件与任务照常）", exc)
         except Exception as exc:
             if not fail_open:
                 raise
@@ -629,10 +652,11 @@ def _load_local_plugin(
 
         dep_roots = resolve_dependency_roots(static_meta.dependencies if static_meta else ())
         if not dep_roots.ok:
-            raise RuntimeError(
-                f"插件 {plugin_id} 声明的依赖无法提供（{dep_roots.reason()}）；"
+            raise PluginDependencyConflict(
+                plugin_id,
+                f"声明的依赖无法提供（{dep_roots.reason()}）；"
                 "契约 2 子进程只可使用宿主验证过的普通 Python 依赖，"
-                f"故加载期拒绝: file={path}"
+                f"故加载期拒绝该插件: file={path}",
             )
 
         from ..core.plugin_record_batch import BatchProducer

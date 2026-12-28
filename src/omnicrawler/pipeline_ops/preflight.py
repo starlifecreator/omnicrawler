@@ -125,7 +125,7 @@ def run_preflight(config: AppConfig) -> dict[str, Any]:
                 f"plugin_dependency_{plugin_id}_{candidates[0]}",
                 "warning",
                 f"插件依赖：{plugin_id}",
-                f"声明的依赖不满足：{install_hint}；契约 2 插件在加载期会拒绝运行。",
+                f"声明的依赖不满足：{install_hint}；该插件将被单独禁用并标注原因，其余任务照常运行。",
                 {
                     "action": "install",
                     "extra": install_hint,

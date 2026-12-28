@@ -483,7 +483,7 @@ def plugin_dependency_warnings(config: Any) -> list[str]:
     """把缺失依赖渲染成可直接展示的一句话（GUI/CLI 共用同一措辞）。"""
     return [
         f"插件 {plugin_id} 声明的依赖不满足：{candidates[0]}（{hint}）；"
-        "契约 2 插件在加载期会被拒绝运行"
+        "该插件将被单独禁用并标注原因，其余任务照常运行"
         for plugin_id, candidates, hint in plugin_dependency_requirements(config)
     ]
 
